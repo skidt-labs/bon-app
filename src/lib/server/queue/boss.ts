@@ -2,6 +2,7 @@
 // `import PgBoss from 'pg-boss'` sieht plausibel aus, scheitert aber beim
 // Vite-SSR-Build ("does not provide an export named 'default'"). Gegen
 // node_modules/pg-boss/dist/index.js verifiziert.
+import type { VorabLesung } from '$lib/server/einlesen/vorablesen';
 import { PgBoss } from 'pg-boss';
 import { AUFTRAG_VERFAELLT_SEKUNDEN } from './fristen';
 import { datenbankUrl } from '$lib/server/db/url';
@@ -9,7 +10,11 @@ import { datenbankUrl } from '$lib/server/db/url';
 export const QUEUE_EXTRACT = 'extract-receipt';
 
 /** `ohneVorpruefung`: „Doch ein Bon, lesen" — die Vorpruefung des OCR-Textes entfaellt. */
-export type ExtractJob = { receiptId: string; ohneVorpruefung?: boolean };
+/**
+ * `vorab` (0.14.0): die Lesung vom Hochladen (einlesen/vorablesen.ts). Der Worker nimmt sie nur,
+ * wenn `bildPfad` noch das Bild des Bons ist — „Neu lesen“ und „Bild bearbeiten“ reihen ohne ein.
+ */
+export type ExtractJob = { receiptId: string; ohneVorpruefung?: boolean; vorab?: VorabLesung };
 
 /** Berichte Stufe 3: angeforderte Zusammenfassungen, zugestellt von bon-matrix. */
 export const QUEUE_MATRIX_BERICHT = 'matrix-bericht';
@@ -98,9 +103,16 @@ export async function getBoss(): Promise<PgBoss> {
  * höheres retryLimit wiederholt also nur noch echte "Mac gerade nicht da"-Fälle
  * öfter, keine dauerhaften.
  */
-export async function enqueueExtraction(receiptId: string, opts: { ohneVorpruefung?: boolean } = {}): Promise<void> {
+export async function enqueueExtraction(
+	receiptId: string,
+	opts: { ohneVorpruefung?: boolean; vorab?: VorabLesung } = {}
+): Promise<void> {
 	const boss = await getBoss();
-	const job: ExtractJob = opts.ohneVorpruefung ? { receiptId, ohneVorpruefung: true } : { receiptId };
+	const job: ExtractJob = {
+		receiptId,
+		...(opts.ohneVorpruefung ? { ohneVorpruefung: true } : {}),
+		...(opts.vorab ? { vorab: opts.vorab } : {})
+	};
 	await boss.send(QUEUE_EXTRACT, job, {
 		retryLimit: 15,
 		retryDelay: 300,

@@ -34,7 +34,7 @@ vi.mock('$lib/server/household', () => ({
 	}),
 	mitgliedschaftWiederherstellen: vi.fn()
 }));
-vi.mock('$lib/server/haushalt/mitglieder', () => ({ mitgliedschaftLaden: vi.fn(async () => ({})) }));
+vi.mock('$lib/server/haushalt/mitglieder', () => ({ mitgliedschaftenLaden: vi.fn(async () => [{}]) }));
 
 import { GET } from './+server';
 import { EINLADUNG_TOKEN_COOKIE } from '$lib/server/haushalt/einladungen';

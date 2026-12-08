@@ -7,7 +7,7 @@
  * ist der Grund, warum die Kaskade ohne Modellaufruf prüfbar ist — dasselbe Muster wie
  * ingest.ts gegen client.ts in Phase 1.
  */
-import { and, asc, eq } from 'drizzle-orm';
+import { and, asc, eq, lt } from 'drizzle-orm';
 import { db } from '../db';
 import { categories, productAliases, products } from '../db/schema';
 import { normalisiereRohtext } from './normalisieren';
@@ -102,7 +102,7 @@ function zuordnungErstellen(
  * Datenbankzugriff auf ein explizites ORDER BY pruefen kann (Review Aufgabe 5,
  * Befund 3/C).
  */
-export function aliasKandidatenQuery(schluessel: string, householdId: string) {
+export function aliasKandidatenQuery(schluessel: string, householdId: string, vor?: Date) {
 	return db
 		.select({
 			productId: productAliases.productId,
@@ -111,7 +111,14 @@ export function aliasKandidatenQuery(schluessel: string, householdId: string) {
 		})
 		.from(productAliases)
 		.innerJoin(products, eq(products.id, productAliases.productId))
-		.where(and(eq(productAliases.rawTextNormalized, schluessel), eq(products.householdId, householdId)))
+		.where(
+			and(
+				eq(productAliases.rawTextNormalized, schluessel),
+				eq(products.householdId, householdId),
+				// Messlauf: nur Regeln, die vor der Bestaetigung des Bons entstanden (keine Selbstbestaetigung).
+				vor ? lt(productAliases.createdAt, vor) : undefined
+			)
+		)
 		.orderBy(asc(productAliases.createdAt), asc(productAliases.id));
 	// Ohne ORDER BY ueberlaesst Postgres die Reihenfolge bei mehreren Treffern (z.B.
 	// derselbe Rohtext, gelernt bei zwei verschiedenen Haendlern) dem Query-Planer —
@@ -126,11 +133,11 @@ export function aliasKandidatenQuery(schluessel: string, householdId: string) {
 	// keine eigene Bedeutung, garantiert aber eine vollstaendige, stabile Ordnung.
 }
 
-/** Produktionsabhaengigkeiten: echte Datenbankzugriffe statt der Testdoubles. */
-function echteKaskadeDeps(merchantId: string | null, householdId: string): KaskadeDeps {
+/** Produktionsabhaengigkeiten: echte Datenbankzugriffe statt der Testdoubles. `vor`: siehe aliasKandidatenQuery. */
+export function echteKaskadeDeps(merchantId: string | null, householdId: string, opts: { vor?: Date } = {}): KaskadeDeps {
 	return {
 		async aliasSuchen(schluessel) {
-			const kandidaten = await aliasKandidatenQuery(schluessel, householdId);
+			const kandidaten = await aliasKandidatenQuery(schluessel, householdId, opts.vor);
 			if (kandidaten.length === 0) return null;
 			// Zeile am UEBERGEBENEN Haendler zuerst, sonst der erste gemaess obiger
 			// deterministischer SQL-Reihenfolge — die Konfidenz-Entscheidung trifft

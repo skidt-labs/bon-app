@@ -79,7 +79,7 @@ describe('verbotenImporte', () => {
 	it('erkennt einen Sternchen-Re-Export als vollstaendigen Verstoss', () => {
 		const treffer = verbotenImporte(`export * from '$lib/server/db/schema';`);
 		expect(treffer.sort()).toEqual(
-			['budgetBetraege', 'budgetKategorien', 'budgets', 'receiptItems', 'receipts'].sort()
+			['budgetBetraege', 'budgetKategorien', 'budgets', 'receiptItems', 'receipts', 'haushaltVerbindungen', 'zuordnungen'].sort()
 		);
 	});
 

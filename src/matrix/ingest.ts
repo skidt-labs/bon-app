@@ -1,10 +1,16 @@
 import { and, eq, inArray } from 'drizzle-orm';
 import { db } from '$lib/server/db';
 import { receipts } from '$lib/server/db/schema';
-import { storeReceiptImage, loescheBilder, istSystemfehler } from '$lib/server/storage/images';
+import { storeReceiptImage, loescheBilder, istSystemfehler, leseBild, storePdf } from '$lib/server/storage/images';
+import { istPdf, pdfVerarbeiten, PDF_GRUND_TEXT, PDF_MAX_BYTES } from '$lib/server/einlesen/pdf';
+import { vorabLesen, vorabAnbieter, type VorabLesung } from '$lib/server/einlesen/vorablesen';
+import type { Grund } from '$lib/bons/hinweise';
 import { enqueueExtraction } from '$lib/server/queue/boss';
-import { nutzerZuMatrixId } from '$lib/server/matrix/links';
+import { nutzerZuMatrixId, type MatrixNutzer } from '$lib/server/matrix/links';
 import { pgCode, pgConstraint } from '$lib/server/db/fehler';
+import { households } from '$lib/server/db/schema';
+import { isNotNull } from 'drizzle-orm';
+import { zielAusBeschriftung } from './beschriftung';
 
 /**
  * Synapse ist auf `max_upload_size: 512M` konfiguriert (für Dateifreigabe im Team).
@@ -66,14 +72,34 @@ export type EingehendesBild = {
 	roomId: string;
 	bytes: Buffer;
 	gesendetAm: Date;
+	/** 0.16.0: Bildunterschrift (beschriftungAus) — Stichwort und „privat“. null = keine. */
+	beschriftung: string | null;
 };
 
+/**
+ * Was im Chat ankam: ein Foto, ein PDF als Datei (0.14.0) — oder etwas anderes. Ein PDF erkennt
+ * der Bot am angekuendigten Typ oder an der Endung; ob es wirklich eines ist, prueft
+ * `nimmBildAuf` am Inhalt.
+ */
+export function anhangArt(inhalt: { msgtype?: string; body?: string; info?: { mimetype?: string } }): 'bild' | 'pdf' | null {
+	if (inhalt.msgtype === 'm.image') return 'bild';
+	if (inhalt.msgtype === 'm.file' && (inhalt.info?.mimetype === 'application/pdf' || /\.pdf$/i.test(inhalt.body ?? ''))) return 'pdf';
+	return null;
+}
+
 export type AufnahmeErgebnis =
-	| { art: 'aufgenommen'; receiptId: string }
+	// `gruende` (0.14.0): die Lesung beim Annehmen vermisst etwas — die Antwort wird zur Warnung.
+	| { art: 'aufgenommen'; receiptId: string; gruende?: Grund[]; haushaltName?: string }
 	// Entwurf E4: das Bild ist schmaler als MIN_BILD_BREITE_PX — der Bon wird
 	// TROTZDEM gespeichert und eingereiht (nichts wird weggeworfen), aber der
 	// Betreiber soll wissen, dass die Auslesung deshalb womöglich nichts findet.
-	| { art: 'aufgenommen_zu_klein'; receiptId: string; breite: number }
+	| { art: 'aufgenommen_zu_klein'; receiptId: string; breite: number; gruende?: Grund[]; haushaltName?: string }
+	/** 0.16.0: Stichwort unbekannt, fremd oder zwei verschiedene — nicht eingelesen. */
+	| { art: 'falsches_stichwort'; gueltig: string[]; wort: string; mehrdeutig?: true }
+	/** 0.16.0: „privat“ in der Unterschrift, Ziel-Rolle Bon-Scanner — nicht eingelesen. */
+	| { art: 'scanner_privat' }
+	/** Ein PDF, das sich nicht verarbeiten laesst (Passwort, zu viele Seiten, kaputt) — der Satz dazu. */
+	| { art: 'pdf_abgelehnt'; satz: string }
 	| { art: 'schon_bekannt'; receiptId: string }
 	| { art: 'nicht_gekoppelt' }
 	| { art: 'zu_gross'; bytes: number; grenze: number }
@@ -93,9 +119,18 @@ export type AufnahmeDeps = {
 		thumbPath: string;
 		source: 'matrix';
 		matrixEventId: string;
+		pdfPath?: string | null;
+		/** 0.16.0: wie bonAnlegen — geteilt, ausser „privat“ stand in der Unterschrift. */
+		privat: boolean;
 	}) => Promise<string>;
+	/** Stichwoerter ALLER Haushalte — nur die Woerter, fuer 'fremd' und die Aehnlichkeit. */
+	alleStichwoerter: () => Promise<string[]>;
 	markiereFehlgeschlagen: (receiptId: string, grund: string) => Promise<void>;
 	loescheBilder: typeof loescheBilder;
+	/** 0.14.0: die schnelle Lesung des gespeicherten Bilds; null, wenn sie nicht gelingt. */
+	vorab: (bildPfad: string, pdfText: string | null) => Promise<{ lesung: VorabLesung; gruende: Grund[] } | null>;
+	pdfVerarbeiten: typeof pdfVerarbeiten;
+	storePdf: typeof storePdf;
 };
 
 const echteDeps: AufnahmeDeps = {
@@ -103,6 +138,16 @@ const echteDeps: AufnahmeDeps = {
 	storeReceiptImage,
 	enqueueExtraction,
 	loescheBilder,
+	pdfVerarbeiten,
+	storePdf,
+	async vorab(bildPfad, pdfText) {
+		// Wie beim Hochladen (api/receipts): das GESPEICHERTE Bild, Fehler heisst ohne Warnung weiter.
+		try {
+			return await vorabLesen(await leseBild(bildPfad), bildPfad, { ...vorabAnbieter(), pdfText });
+		} catch {
+			return null;
+		}
+	},
 	async findeBonZuEreignis(eventId) {
 		const [zeile] = await db
 			.select({ id: receipts.id })
@@ -110,9 +155,16 @@ const echteDeps: AufnahmeDeps = {
 			.where(eq(receipts.matrixEventId, eventId));
 		return zeile?.id ?? null;
 	},
-	async legeBonAn(werte) {
-		const [zeile] = await db.insert(receipts).values(werte).returning({ id: receipts.id });
+	async legeBonAn({ privat, ...werte }) {
+		const [zeile] = await db
+			.insert(receipts)
+			.values({ ...werte, sichtbarkeit: privat ? 'privat' : 'geteilt', privatGewuenscht: privat ? true : null })
+			.returning({ id: receipts.id });
 		return zeile.id;
+	},
+	async alleStichwoerter() {
+		const zeilen = await db.select({ s: households.stichwort }).from(households).where(isNotNull(households.stichwort));
+		return zeilen.map((z) => z.s!);
 	},
 	async markiereFehlgeschlagen(receiptId, grund) {
 		await db
@@ -148,22 +200,46 @@ export async function nimmBildAuf(
 	// kein Bild auf der Platte, kein Bon, kein Job. Auch hier gilt: ein
 	// Datenbankfehler ist kein "nicht gekoppelt" — sonst würde eine Störung einen
 	// echten, gekoppelten Nutzer unbemerkt abweisen.
-	let nutzer: { userId: string; householdId: string; displayName: string } | null;
+	let nutzer: MatrixNutzer | null;
+	let alleStichwoerter: string[];
 	try {
 		nutzer = await d.nutzerZuMatrixId(bild.senderMatrixId);
+		alleStichwoerter = nutzer && bild.beschriftung ? await d.alleStichwoerter() : [];
 	} catch (err) {
 		console.error('[matrix/ingest] Zugangskontrolle fehlgeschlagen', err);
 		return { art: 'fehler', grund: err instanceof Error ? err.message : String(err) };
 	}
-	if (!nutzer) return { art: 'nicht_gekoppelt' };
+	if (!nutzer || nutzer.haushalte.length === 0) return { art: 'nicht_gekoppelt' };
+
+	// 0.16.0: Ziel und „privat“ aus der Bildunterschrift — VOR dem Speichern: was nicht
+	// eingelesen wird, hinterlaesst auch kein Bild auf der Platte.
+	const ziel = zielAusBeschriftung(bild.beschriftung, nutzer.haushalte, alleStichwoerter);
+	if (ziel.art !== 'ok') {
+		const gueltig = nutzer.haushalte.flatMap((h) => (h.stichwort ? [h.stichwort] : []));
+		if (ziel.art === 'mehrdeutig') return { art: 'falsches_stichwort', gueltig, wort: '', mehrdeutig: true };
+		return { art: 'falsches_stichwort', gueltig, wort: ziel.art === 'fremd' ? ziel.stichwort : ziel.wort };
+	}
+	const haushalt = nutzer.haushalte.find((h) => h.householdId === ziel.householdId)!;
+	if (ziel.privat && haushalt.rolle === 'bon_scanner') return { art: 'scanner_privat' };
+	const nennt = nutzer.haushalte.length > 1 ? { haushaltName: haushalt.name } : {};
 
 	if (bild.bytes.byteLength > MAX_BILD_BYTES) {
 		return { art: 'zu_gross', bytes: bild.bytes.byteLength, grenze: MAX_BILD_BYTES };
 	}
 
+	// 0.14.0: ein E-Bon als PDF — gerendert laeuft er wie ein Foto (einlesen/pdf.ts).
+	const istEinPdf = istPdf(bild.bytes);
+	if (istEinPdf && bild.bytes.byteLength > PDF_MAX_BYTES) {
+		return { art: 'zu_gross', bytes: bild.bytes.byteLength, grenze: PDF_MAX_BYTES };
+	}
+	const pdf = istEinPdf ? await d.pdfVerarbeiten(bild.bytes) : null;
+	if (pdf && !pdf.ok) return { art: 'pdf_abgelehnt', satz: PDF_GRUND_TEXT[pdf.grund] };
+
 	let pfade: { imagePath: string; thumbPath: string; width: number };
 	try {
-		pfade = await d.storeReceiptImage(bild.bytes, bild.gesendetAm);
+		pfade = pdf?.ok
+			? await d.storeReceiptImage(pdf.bild, bild.gesendetAm, pdf.ersteSeite)
+			: await d.storeReceiptImage(bild.bytes, bild.gesendetAm);
 	} catch (err) {
 		// W4 (Korrekturrunde 2): Zwei ganz verschiedene Ursachen landeten hier bisher
 		// im selben Topf. `storeReceiptImage` schreibt zwei Dateien (Original,
@@ -186,22 +262,42 @@ export async function nimmBildAuf(
 		return { art: 'kein_bild', grund: err instanceof Error ? err.message : String(err) };
 	}
 
+	let pdfPath: string | null = null;
+	if (pdf?.ok) {
+		try {
+			pdfPath = await d.storePdf(bild.bytes, bild.gesendetAm);
+		} catch (err) {
+			await d.loescheBilder([pfade.imagePath, pfade.thumbPath]);
+			console.error('[matrix/ingest] PDF-Speicherung fehlgeschlagen', err);
+			return { art: 'fehler', grund: err instanceof Error ? err.message : String(err) };
+		}
+	}
+
+	// 0.14.0: einmal schnell lesen — fehlt die Endsumme o. ae., warnt die Antwort. VOR dem
+	// Anlegen (wie beim Hochladen): stuende der Bon waehrend der bis zu 15 s schon in der
+	// Datenbank, liesse ein Neustart des Bots ihn ohne Auftrag auf `pending` zurueck — das
+	// erneut zugestellte Ereignis endet in `schon_bekannt` (Abschlusspruefung 0.14.0, Wichtig 1).
+	const gelesen = await d.vorab(pfade.imagePath, pdf?.ok ? pdf.text : null).catch(() => null);
+	const gruende = gelesen?.gruende.length ? { gruende: gelesen.gruende } : {};
+
 	let receiptId: string;
 	try {
 		receiptId = await d.legeBonAn({
-			householdId: nutzer.householdId,
+			householdId: haushalt.householdId,
+			privat: ziel.privat,
 			uploadedBy: nutzer.userId,
 			imagePath: pfade.imagePath,
 			thumbPath: pfade.thumbPath,
 			source: 'matrix',
-			matrixEventId: bild.eventId
+			matrixEventId: bild.eventId,
+			...(pdfPath ? { pdfPath } : {})
 		});
 	} catch (err) {
 		// Sammelfassung 4.2: Der Bon ist nicht angelegt — auf die gerade abgelegten Dateien zeigt
 		// keine Zeile, auch beim Ereignis-Konflikt nicht (der schnellere Aufruf hat seine eigenen
 		// gespeichert). Ohne dieses Loeschen blieben sie verwaist liegen; einen Aufraeumer im
 		// Hintergrund gibt es bewusst nicht (Entscheidung 07.10.2026). loescheBilder wirft nie.
-		await d.loescheBilder([pfade.imagePath, pfade.thumbPath]);
+		await d.loescheBilder([pfade.imagePath, pfade.thumbPath, ...(pdfPath ? [pdfPath] : [])]);
 		// Wettlauf: ein zweiter, gleichzeitiger Aufruf für DASSELBE Ereignis (z. B.
 		// ein erneut zugestelltes /sync nach einem Neustart) kann hier ankommen,
 		// obwohl findeBonZuEreignis oben noch nichts fand — der andere Aufruf hat
@@ -239,7 +335,8 @@ export async function nimmBildAuf(
 	}
 
 	try {
-		await d.enqueueExtraction(receiptId);
+		if (gelesen) await d.enqueueExtraction(receiptId, { vorab: gelesen.lesung });
+		else await d.enqueueExtraction(receiptId);
 	} catch (err) {
 		// Der Bon EXISTIERT samt Bild. Fehlgeschlagen ist nur der Hintergrundauftrag,
 		// und den bringt ein erneutes Aufnehmen nicht zurück — es erzeugte nur einen
@@ -262,10 +359,12 @@ export async function nimmBildAuf(
 	// Entwurf E4: die Breite entscheidet, ob Tesseract später überhaupt etwas lesen
 	// kann — der Bon ist an dieser Stelle bereits gespeichert und eingereiht, das
 	// hier ändert daran nichts, nur die Antwort an den Nutzer wird eine andere.
-	if (pfade.width < MIN_BILD_BREITE_PX) {
-		return { art: 'aufgenommen_zu_klein', receiptId, breite: pfade.width };
+	// Bei einem PDF waehlt der Renderer die Breite, nicht Element — der Rat „ueber das
+	// Datei-Symbol schicken“ waere dort Unsinn (Abschlusspruefung 0.14.0, Klein 6).
+	if (!pdf && pfade.width < MIN_BILD_BREITE_PX) {
+		return { art: 'aufgenommen_zu_klein', receiptId, breite: pfade.width, ...gruende, ...nennt };
 	}
-	return { art: 'aufgenommen', receiptId };
+	return { art: 'aufgenommen', receiptId, ...gruende, ...nennt };
 }
 
 /**

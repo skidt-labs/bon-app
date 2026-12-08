@@ -103,3 +103,74 @@ describe('Antwort an den Nutzer', () => {
 		expect(a.text).toMatch(/Posteingang/);
 	});
 });
+
+describe('Antwort mit Warnung (0.14.0)', () => {
+	it('Endsumme fehlt', () => {
+		const a = antwortFuer({ art: 'aufgenommen', receiptId: 'r1', gruende: ['keine_endsumme'] });
+		expect(a.text).toBe(
+			'⚠️ Bon angekommen, aber die Endsumme habe ich nicht gefunden. Schick lieber ein neues Foto — dieser Bon liegt trotzdem zur Prüfung bereit, einen überzähligen verwirfst du in der App.'
+		);
+		expect(a.alarm).toBe(false);
+	});
+	it('mehrere Gruende in einem Satz', () => {
+		const a = antwortFuer({ art: 'aufgenommen', receiptId: 'r1', gruende: ['keine_endsumme', 'kein_datum'] });
+		expect(a.text).toContain('aber die Endsumme und das Datum habe ich nicht gefunden.');
+	});
+	it('kaum Text', () => {
+		expect(antwortFuer({ art: 'aufgenommen', receiptId: 'r1', gruende: ['kaum_text'] }).text).toContain('aber ich konnte kaum Text lesen.');
+	});
+	it('mit „zu klein“ zusammen: eine Nachricht', () => {
+		const a = antwortFuer({ art: 'aufgenommen_zu_klein', receiptId: 'r1', breite: 297, gruende: ['kein_datum'] });
+		expect(a.text).toContain('das Datum habe ich nicht gefunden');
+		expect(a.text).toContain('297px');
+	});
+	it('ohne Gruende wie bisher', () => {
+		expect(antwortFuer({ art: 'aufgenommen', receiptId: 'r1', gruende: [] }).text).toBe('✅ Bon angekommen, wird ausgelesen.');
+	});
+	it('PDF abgelehnt: der Satz', () => {
+		expect(antwortFuer({ art: 'pdf_abgelehnt', satz: 'Das PDF ist passwortgeschützt.' })).toEqual({
+			text: 'Das PDF ist passwortgeschützt. Es ist kein Bon entstanden.',
+			alarm: false
+		});
+	});
+});
+
+describe('antwortFuer: Haushalte (0.16.0)', () => {
+	it('falsches_stichwort nennt das Wort und die eigenen Stichwoerter', () => {
+		expect(antwortFuer({ art: 'falsches_stichwort', gueltig: ['musterhaus', 'erika-weg'], wort: 'erika-wge' })).toEqual({
+			text: 'Das Stichwort „erika-wge“ kenne ich nicht. Deine Stichwörter: musterhaus, erika-weg. Bon nicht eingelesen.',
+			alarm: false
+		});
+	});
+
+	it('falsches_stichwort ohne eigene Stichwoerter', () => {
+		expect(antwortFuer({ art: 'falsches_stichwort', gueltig: [], wort: 'nachbarn' }).text).toBe(
+			'Das Stichwort „nachbarn“ kenne ich nicht. Du hast noch keine Stichwörter — ohne Stichwort landet der Bon in deinem Standardhaushalt. Bon nicht eingelesen.'
+		);
+	});
+
+	it('mehrdeutig', () => {
+		expect(antwortFuer({ art: 'falsches_stichwort', gueltig: ['musterhaus', 'erika-weg'], wort: '', mehrdeutig: true }).text).toBe(
+			'Zwei Stichwörter in einer Nachricht — welcher Haushalt? Deine Stichwörter: musterhaus, erika-weg. Bon nicht eingelesen.'
+		);
+	});
+
+	it('scanner_privat', () => {
+		expect(antwortFuer({ art: 'scanner_privat' })).toEqual({
+			text: 'Als Bon-Scanner kannst du nicht privat hochladen. Bon nicht eingelesen.',
+			alarm: false
+		});
+	});
+
+	it('aufgenommen mit haushaltName nennt den Haushalt', () => {
+		expect(antwortFuer({ art: 'aufgenommen', receiptId: 'r1', haushaltName: 'Haushalt Musterhaus' }).text).toBe(
+			'✅ Bon in „Haushalt Musterhaus“ angekommen, wird ausgelesen.'
+		);
+	});
+
+	it('Warnung mit haushaltName nennt den Haushalt auch', () => {
+		expect(antwortFuer({ art: 'aufgenommen', receiptId: 'r1', haushaltName: 'Haushalt Musterhaus', gruende: ['keine_endsumme'] }).text).toMatch(
+			/^⚠️ Bon in „Haushalt Musterhaus“ angekommen, aber die Endsumme habe ich nicht gefunden\./
+		);
+	});
+});

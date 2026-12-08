@@ -20,6 +20,7 @@ import {
 import { bonPasst, kriterienAktiv, positionsTreffer, type PositionFuerFilter } from './kriterien';
 import { filterAufloesen, stammdatenLaden } from './aufloesen';
 import { tagesgrenzen } from '$lib/server/zeit';
+import { beiUnsCents, zeileZaehltBeiUns } from '$lib/server/zuordnung/zaehlen';
 import { sichtbareBons } from '$lib/server/zugriff/sichtbar';
 import type { Zugriffskontext } from '$lib/server/zugriff/kontext';
 import { budgetsNichtZeigbar, zeitraumTage, type BerichtFilter } from '$lib/berichte/filter';
@@ -53,7 +54,8 @@ export async function bonsImFenster(
 			id: receipts.id,
 			zeit: wann,
 			tag: alsTag,
-			cents: receipts.totalGrossCents,
+			// R2a: gedruckte Summe minus an andere Haushalte abgegebene Zeilen.
+			cents: beiUnsCents,
 			sichtbarkeit: receipts.sichtbarkeit,
 			uploadedBy: receipts.uploadedBy,
 			merchantId: receipts.merchantId,
@@ -80,7 +82,8 @@ export async function positionenZu(db: typeof Db, bonIds: string[]): Promise<Pos
 			appliesToLine: receiptItems.appliesToLine
 		})
 		.from(receiptItems)
-		.where(inArray(receiptItems.receiptId, bonIds))
+		// R2a: abgegebene Zeilen zaehlen beim Ziel, nicht hier (Budgets, Kategorien, Suche).
+		.where(and(inArray(receiptItems.receiptId, bonIds), zeileZaehltBeiUns))
 		.orderBy(asc(receiptItems.receiptId), asc(receiptItems.lineNo));
 }
 
@@ -95,7 +98,7 @@ export async function monatsSummenLaden(
 	f: Pick<BerichtFilter, 'umfang'>
 ): Promise<Record<string, number>> {
 	const zeilen = await db
-		.select({ monat: alsMonat, cents: sql<number>`coalesce(sum(${receipts.totalGrossCents}), 0)::int` })
+		.select({ monat: alsMonat, cents: sql<number>`coalesce(sum(${beiUnsCents}), 0)::int` })
 		.from(receipts)
 		.where(and(bonBedingung(k, f), eq(receipts.status, 'confirmed')))
 		.groupBy(alsMonat);

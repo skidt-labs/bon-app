@@ -62,7 +62,8 @@ export async function erstanmeldungAnlegen(profile: {
 		await tx.insert(householdMembers).values({
 			householdId: h.id,
 			userId: u.id,
-			rolle: 'verwalter'
+			rolle: 'besitzer',
+			standard: true
 		});
 		return { userId: u.id, householdId: h.id };
 	});
@@ -70,7 +71,7 @@ export async function erstanmeldungAnlegen(profile: {
 
 /**
  * Ein BESTEHENDER Nutzer ohne Mitgliedschaft bekommt einen eigenen, leeren Haushalt und
- * wird dessen Verwalter — dieselbe Behandlung wie bei einer Erstanmeldung, nur ohne den
+ * wird dessen Besitzer — dieselbe Behandlung wie bei einer Erstanmeldung, nur ohne den
  * Nutzer-Datensatz neu anzulegen (er ist ja schon da).
  *
  * Review-Befund Fix-Runde 2 (Aufgabe 4): `mitgliedEntfernen()` entfernt die
@@ -97,7 +98,7 @@ export async function mitgliedschaftWiederherstellen(
 ): Promise<{ householdId: string }> {
 	return db.transaction(async (tx) => {
 		const h = await neuerHaushalt(tx, anzeigename);
-		await tx.insert(householdMembers).values({ householdId: h.id, userId, rolle: 'verwalter' });
+		await tx.insert(householdMembers).values({ householdId: h.id, userId, rolle: 'besitzer', standard: true });
 		return { householdId: h.id };
 	});
 }

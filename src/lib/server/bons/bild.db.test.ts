@@ -135,4 +135,24 @@ describe.skipIf(process.env.RUN_DB_TESTS !== '1')('Bild bearbeiten: veralteter S
 			expect(eingereiht).toEqual([]);
 		});
 	});
+
+	// 0.14.0: ein PDF-Bon hat ein gerendertes Bild — bearbeiten hiesse, es vom PDF zu trennen.
+	it('lehnt Bearbeiten und Original zurueck bei einem PDF-Bon ab', async () => {
+		const deps: BildDeps = {
+			speichern: async () => ({ imagePath: 'test/x.webp', thumbPath: 'test/x.thumb.webp', width: 1 }),
+			loeschen: async () => {},
+			einreihen: async () => {}
+		};
+		await zurueckgerollt(async (tx) => {
+			const { k } = await testHaushalt(tx, { rolle: 'mitglied' });
+			const [b] = await tx
+				.insert(receipts)
+				.values({ householdId: k.haushaltId, uploadedBy: k.nutzerId, imagePath: 'test/pdf.webp', thumbPath: 'test/pdf.thumb.webp', pdfPath: 'test/pdf.pdf', status: 'review' })
+				.returning({ id: receipts.id });
+			const PDF = { ok: false, status: 409, meldung: 'Bei einem PDF-Bon lässt sich das Bild nicht bearbeiten.' };
+			expect(await bildErsetzen(tx as never, k, b.id, Buffer.from('x'), deps)).toEqual(PDF);
+			expect(await originalWiederherstellen(tx as never, k, b.id, deps)).toEqual(PDF);
+		});
+	});
 });
+

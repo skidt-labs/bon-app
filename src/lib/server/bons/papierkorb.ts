@@ -15,6 +15,9 @@ import { enqueueExtraction } from '$lib/server/queue/boss';
 import { loescheBilder } from '$lib/server/storage/images';
 import { PAPIERKORB_TAGE } from '$lib/bons/papierkorb';
 import { DOPPEL_GRUND } from '$lib/bons/beanstandungen';
+import { zielBonGebunden, eingangAblehnen } from '$lib/server/zuordnung/eingang';
+import { hatAbgeschickte, offeneZurueckziehen } from '$lib/server/zuordnung/sperren';
+import { darf } from '$lib/server/zugriff/faehigkeiten';
 
 type Verbindung = typeof Db;
 type Tx = Parameters<Parameters<typeof Db.transaction>[0]>[0];
@@ -29,6 +32,17 @@ const NICHT_BERECHTIGT: PapierkorbFehler = {
 	ok: false,
 	status: 403,
 	meldung: 'Das darf nur, wer den Bon hochgeladen hat, oder der Verwalter.'
+};
+const ZIEL_NUR_ABLEHNEN: PapierkorbFehler = {
+	ok: false,
+	status: 403,
+	meldung: 'Diesen Bon hat ein anderer Haushalt geschickt. Zurückgeben können Besitzer und Verwalter über „Ablehnen“.'
+};
+const ZIEL_RUECKFRAGE: PapierkorbFehler = {
+	ok: false,
+	status: 409,
+	meldung: 'Diesen Bon hat ein anderer Haushalt geschickt. Verwerfen heißt zurückgeben: er verschwindet hier, und die Positionen zählen wieder beim anderen Haushalt. Wirklich zurückgeben?',
+	brauchtRueckfrage: true
 };
 const GEAENDERT: PapierkorbFehler = {
 	ok: false,
@@ -65,20 +79,45 @@ export async function inPapierkorbLegen(
 	if (r.bon === null) return r.fehler;
 	const { bon } = r;
 	if (bon.status === 'verworfen') return { ok: false, status: 409, meldung: 'Dieser Bon liegt schon im Papierkorb.' };
+	// R2a: ein Bon von einem anderen Haushalt, der noch an seinem Absender haengt: Loeschen im Ziel
+	// heisst Ablehnen (Entwurf, „Eingang“) — das duerfen nur Besitzer und Verwalter, nicht der
+	// Hochlader (die absendende Person). Ein eigenstaendiger geht wie jeder Bon in den Papierkorb.
+	if (bon.zuordnungId && (await zielBonGebunden(d, bon.zuordnungId))) {
+		if (!darf(k, 'eingangEntscheiden')) return ZIEL_NUR_ABLEHNEN;
+		if (bon.status === 'confirmed' && !bestaetigtWegnehmen) return ZIEL_RUECKFRAGE;
+		const e = await eingangAblehnen(k, bon.zuordnungId, d);
+		if (e === 'ok') return { ok: true };
+		if (e === 'unbekannt') return GEAENDERT;
+		// 'eigenstaendig': der Absender-Bon ist eben weg — dann wie jeder Bon weiter.
+	}
+	// 0.16.0: Der Bon-Scanner verwirft eigene Fehlschuesse, aber nichts, was der Haushalt
+	// schon geprueft hat und was in Berichten und Budgets zaehlt.
+	if (bon.status === 'confirmed' && k.rolle === 'bon_scanner') {
+		return { ok: false, status: 403, meldung: 'Einen bestätigten Bon kann nur der Haushalt verwerfen, nicht der Bon-Scanner.' };
+	}
 	if (bon.status === 'confirmed' && !bestaetigtWegnehmen) {
+		// R2a: die Rueckfrage nennt, was mit Abgeschicktem geschieht (Entwurf, „Löschen des Absender-Bons“).
+		const abgeschickt = await hatAbgeschickte(d, bon.id);
 		return {
 			ok: false,
 			status: 409,
-			meldung: 'Dieser Bon ist bestätigt und zählt in Berichten und Budgets. Im Papierkorb zählt er nicht mehr — wirklich verwerfen?',
+			meldung:
+				'Dieser Bon ist bestätigt und zählt in Berichten und Budgets. Im Papierkorb zählt er nicht mehr — wirklich verwerfen?' +
+				(abgeschickt ? ' Was noch offen beim anderen Haushalt liegt, wird zurückgezogen; was er schon angenommen hat, bleibt dort.' : ''),
 			brauchtRueckfrage: true
 		};
 	}
-	const getroffen = await d
-		.update(receipts)
-		.set({ status: 'verworfen', statusVorVerwerfen: bon.status, verworfenAm: sql`now()`, verworfenVon: k.nutzerId })
-		.where(and(eq(receipts.id, bon.id), eq(receipts.status, bon.status)))
-		.returning({ id: receipts.id });
-	return getroffen.length === 1 ? { ok: true } : GEAENDERT;
+	return d.transaction(async (tx) => {
+		const getroffen = await tx
+			.update(receipts)
+			.set({ status: 'verworfen', statusVorVerwerfen: bon.status, verworfenAm: sql`now()`, verworfenVon: k.nutzerId })
+			.where(and(eq(receipts.id, bon.id), eq(receipts.status, bon.status)))
+			.returning({ id: receipts.id });
+		if (getroffen.length !== 1) return GEAENDERT;
+		// R2a: offene Eingaenge beim Ziel zurueck, angenommene werden eigenstaendig — in derselben Transaktion.
+		await offeneZurueckziehen(tx, bon.id);
+		return { ok: true } as const;
+	});
 }
 
 export async function ausPapierkorbHolen(
@@ -135,7 +174,7 @@ export function verwaisteAbhaengige(abhaengige: { id: string; original: string |
  * `vermutetes_original_id` hat ON DELETE SET NULL schon geleert. Dasselbe nullif wie bei
  * „eigener Einkauf" (bons/doppelt.ts): ohne Beanstandung steht dort null, nie [].
  */
-async function doppelVerweiseLoesen(tx: Tx, ids: string[]): Promise<void> {
+export async function doppelVerweiseLoesen(tx: Tx, ids: string[]): Promise<void> {
 	const betroffen = inArray(receipts.id, ids);
 	await tx
 		.update(receipts)
@@ -170,6 +209,9 @@ export async function bonsEndgueltigLoeschen(d: Verbindung, ids: string[], opts:
 			.select({ id: receipts.id, original: receipts.vermutetesOriginalId })
 			.from(receipts)
 			.where(inArray(receipts.vermutetesOriginalId, ids));
+		// R2a: offene Eingaenge sind schon beim Verwerfen zurueckgezogen (inPapierkorbLegen ist der
+		// einzige Weg hinein, und im Papierkorb wird nichts abgeschickt). Hier loest die Kaskade nur
+		// noch die Verknuepfung angenommener Ziel-Bons (quelle_receipt_id → null); sie bleiben.
 		const geloescht = await tx
 			.delete(receipts)
 			.where(
@@ -184,15 +226,16 @@ export async function bonsEndgueltigLoeschen(d: Verbindung, ids: string[], opts:
 				imagePath: receipts.imagePath,
 				thumbPath: receipts.thumbPath,
 				originalImagePath: receipts.originalImagePath,
-				originalThumbPath: receipts.originalThumbPath
+				originalThumbPath: receipts.originalThumbPath,
+				pdfPath: receipts.pdfPath
 			});
 		const verwaist = verwaisteAbhaengige(abhaengige, new Set(geloescht.map((b) => b.id)));
 		if (verwaist.length > 0) await doppelVerweiseLoesen(tx, verwaist);
 		return geloescht;
 	});
-	// Ein bearbeiteter Bon hat zwei Fassungen (bons/bild.ts) — beide gehen.
+	// Ein bearbeiteter Bon hat zwei Fassungen (bons/bild.ts) — beide gehen, dazu ein PDF (0.14.0).
 	await loescheBilder(
-		weg.flatMap((b) => [b.imagePath, b.thumbPath, b.originalImagePath, b.originalThumbPath].filter((p): p is string => p !== null))
+		weg.flatMap((b) => [b.imagePath, b.thumbPath, b.originalImagePath, b.originalThumbPath, b.pdfPath].filter((p): p is string => typeof p === 'string'))
 	);
 	return weg.length;
 }

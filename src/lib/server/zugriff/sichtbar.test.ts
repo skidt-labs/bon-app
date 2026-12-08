@@ -51,7 +51,18 @@ describe('sichtbareBons', () => {
 		// Haushalt; nur die Rolle unterscheidet sie. Das Ergebnis muss identisch sein.
 		const alsVerwalter: Zugriffskontext = { haushaltId: 'h1', nutzerId: 'u1', rolle: 'verwalter' };
 		const alsMitglied: Zugriffskontext = { haushaltId: 'h1', nutzerId: 'u1', rolle: 'mitglied' };
+		const alsBesitzer: Zugriffskontext = { haushaltId: 'h1', nutzerId: 'u1', rolle: 'besitzer' };
 		expect(alsSql(sichtbareBons(alsVerwalter))).toBe(alsSql(sichtbareBons(alsMitglied)));
+		expect(alsSql(sichtbareBons(alsBesitzer))).toBe(alsSql(sichtbareBons(alsMitglied)));
+	});
+
+	// 0.16.0: die Rolle kann Sicht EINSCHRAENKEN, nie erweitern. Der Bon-Scanner sieht nur,
+	// was er selbst hochgeladen hat — geteilte Bons anderer nicht.
+	it('zeigt dem Bon-Scanner nur eigene Bons, ohne Rueckgriff auf geteilt', () => {
+		const sql = alsSql(sichtbareBons({ haushaltId: 'h1', nutzerId: 'u1', rolle: 'bon_scanner' }));
+		expect(sql).toContain('household_id');
+		expect(sql).toContain('uploaded_by');
+		expect(sql).not.toContain('sichtbarkeit');
 	});
 });
 
@@ -74,6 +85,11 @@ describe('sichtbareToepfe', () => {
 		expect(alsToepfeSql(sichtbareToepfe(alsVerwalter))).toBe(
 			alsToepfeSql(sichtbareToepfe(alsMitglied))
 		);
+	});
+
+	it('zeigt dem Bon-Scanner keinen Topf', () => {
+		const sql = alsToepfeSql(sichtbareToepfe({ haushaltId: 'h1', nutzerId: 'u1', rolle: 'bon_scanner' }));
+		expect(sql).toMatch(/where false/i);
 	});
 });
 

@@ -2,11 +2,13 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { DrizzleQueryError } from 'drizzle-orm';
 import {
 	nimmBildAuf,
+	anhangArt,
 	MAX_BILD_BYTES,
 	MIN_BILD_BREITE_PX,
 	pruefeAngekuendigteGroesse,
 	type EingehendesBild
 } from './ingest';
+import type { MatrixNutzer } from '$lib/server/matrix/links';
 
 const bild = (ueber: Partial<EingehendesBild> = {}): EingehendesBild => ({
 	eventId: '$ereignis1',
@@ -14,12 +16,18 @@ const bild = (ueber: Partial<EingehendesBild> = {}): EingehendesBild => ({
 	roomId: '!raum:example.org',
 	bytes: Buffer.alloc(1024, 7),
 	gesendetAm: new Date('2026-09-14T12:00:00Z'),
+	beschriftung: null,
 	...ueber
 });
 
+type Haushalt = MatrixNutzer['haushalte'][number];
+const EIN_HAUSHALT: Haushalt[] = [{ householdId: 'h1', name: 'Haushalt Eins', stichwort: null, rolle: 'mitglied', standard: true }];
+const nutzerMit = (haushalte: Haushalt[]) => vi.fn(async () => ({ userId: 'u1', displayName: 'Erika', haushalte }));
+
 function deps(ueber: Record<string, unknown> = {}) {
 	return {
-		nutzerZuMatrixId: vi.fn(async () => ({ userId: 'u1', householdId: 'h1', displayName: 'Erika' })),
+		nutzerZuMatrixId: nutzerMit(EIN_HAUSHALT),
+		alleStichwoerter: vi.fn(async () => [] as string[]),
 		// Breite deutlich über MIN_BILD_BREITE_PX: bestehende Tests erwarten 'aufgenommen',
 		// nicht die neue Warnvariante (Entwurf E4) — siehe eigene Tests weiter unten.
 		storeReceiptImage: vi.fn(async () => ({ imagePath: 'a.webp', thumbPath: 'a.thumb.webp', width: 900 })),
@@ -416,5 +424,167 @@ describe('pruefeAngekuendigteGroesse (W2b)', () => {
 	// abgewiesen wird.
 	it('lässt eine fehlende Angabe durch', () => {
 		expect(pruefeAngekuendigteGroesse(undefined)).toBeNull();
+	});
+});
+
+// 0.14.0 (Entwurf 2026-10-30-warnung-pdf, „Matrix“): der Bot liest beim Annehmen vorab und
+// warnt; ein PDF ist ein Bon.
+describe('nimmBildAuf: Vorab-Lesung und PDF', () => {
+	const lesung = { bildPfad: 'a.webp', text: 'T', zeilen: null, lauf: { engine: 'paddleocr' as const, durationMs: 1, options: {} }, quelle: 'ocr' as const };
+
+	it('mit Gruenden: aufgenommen samt Gruenden, Lesung im Auftrag', async () => {
+		const vorab = vi.fn(async () => ({ lesung, gruende: ['keine_endsumme' as const] }));
+		const d = deps({ vorab });
+		const r = await nimmBildAuf(bild(), d);
+		expect(r).toEqual({ art: 'aufgenommen', receiptId: 'r1', gruende: ['keine_endsumme'] });
+		expect(vorab).toHaveBeenCalledWith('a.webp', null);
+		expect(d.enqueueExtraction).toHaveBeenCalledWith('r1', { vorab: lesung });
+	});
+
+	it('zu klein und Gruende zusammen', async () => {
+		const d = deps({
+			vorab: vi.fn(async () => ({ lesung, gruende: ['kaum_text' as const] })),
+			storeReceiptImage: vi.fn(async () => ({ imagePath: 'a.webp', thumbPath: 'a.thumb.webp', width: 200 }))
+		});
+		expect(await nimmBildAuf(bild(), d)).toEqual({ art: 'aufgenommen_zu_klein', receiptId: 'r1', breite: 200, gruende: ['kaum_text'] });
+	});
+
+	it('PDF: gerendert gespeichert, PDF daneben, Bon mit pdfPath, Textebene an die Lesung', async () => {
+		const pdfVerarbeiten = vi.fn(async () => ({ ok: true as const, bild: Buffer.from('bild'), ersteSeite: Buffer.from('s1'), seiten: 1, text: 'TEXT' }));
+		const storePdf = vi.fn(async () => 'a.pdf');
+		const vorab = vi.fn(async () => null);
+		const d = deps({ pdfVerarbeiten, storePdf, vorab });
+		const r = await nimmBildAuf(bild({ bytes: Buffer.from('%PDF-1.4 x') }), d);
+		expect(r).toEqual({ art: 'aufgenommen', receiptId: 'r1' });
+		expect(d.storeReceiptImage).toHaveBeenCalledWith(Buffer.from('bild'), expect.any(Date), Buffer.from('s1'));
+		expect((d.legeBonAn.mock.calls[0] as unknown[])[0]).toMatchObject({ pdfPath: 'a.pdf' });
+		expect(vorab).toHaveBeenCalledWith('a.webp', 'TEXT');
+	});
+
+	it('PDF mit Passwort: abgelehnt mit Satz, nichts gespeichert', async () => {
+		const d = deps({ pdfVerarbeiten: vi.fn(async () => ({ ok: false as const, grund: 'passwort' as const })), storePdf: vi.fn() });
+		expect(await nimmBildAuf(bild({ bytes: Buffer.from('%PDF-1.4 x') }), d)).toEqual({ art: 'pdf_abgelehnt', satz: 'Das PDF ist passwortgeschützt.' });
+		expect(d.storeReceiptImage).not.toHaveBeenCalled();
+	});
+
+	it('PDF: scheitert das Anlegen, gehen Bild und PDF wieder weg', async () => {
+		const d = deps({
+			pdfVerarbeiten: vi.fn(async () => ({ ok: true as const, bild: Buffer.from('bild'), ersteSeite: Buffer.from('s1'), seiten: 1, text: null })),
+			storePdf: vi.fn(async () => 'a.pdf'),
+			legeBonAn: vi.fn(async () => {
+				throw new Error('db weg');
+			})
+		});
+		await nimmBildAuf(bild({ bytes: Buffer.from('%PDF-1.4 x') }), d);
+		expect(d.loescheBilder).toHaveBeenCalledWith(['a.webp', 'a.thumb.webp', 'a.pdf']);
+	});
+});
+
+describe('anhangArt', () => {
+	it('Bild, PDF als Datei, sonst nichts', () => {
+		expect(anhangArt({ msgtype: 'm.image' })).toBe('bild');
+		expect(anhangArt({ msgtype: 'm.file', info: { mimetype: 'application/pdf' } })).toBe('pdf');
+		expect(anhangArt({ msgtype: 'm.file', body: 'E-Bon.pdf' })).toBe('pdf');
+		expect(anhangArt({ msgtype: 'm.file', info: { mimetype: 'text/plain' }, body: 'x.txt' })).toBeNull();
+		expect(anhangArt({ msgtype: 'm.text' })).toBeNull();
+	});
+});
+
+// Abschlusspruefung 0.14.0, Wichtig 1: die Lesung VOR dem Anlegen — sonst stuende waehrend der
+// bis zu 15 s ein Bon ohne Auftrag in der Datenbank, und ein Neustart des Bots liesse ihn
+// unsichtbar auf `pending` (das erneut zugestellte Ereignis endet in `schon_bekannt`).
+describe('nimmBildAuf: Reihenfolge', () => {
+	it('liest vorab, BEVOR der Bon angelegt wird', async () => {
+		const reihe: string[] = [];
+		const d = deps({
+			vorab: vi.fn(async () => {
+				reihe.push('vorab');
+				return null;
+			}),
+			legeBonAn: vi.fn(async () => {
+				reihe.push('anlegen');
+				return 'r1';
+			})
+		});
+		await nimmBildAuf(bild(), d);
+		expect(reihe).toEqual(['vorab', 'anlegen']);
+	});
+
+	it('PDF: kein „zu klein“ — die Breite waehlt der Renderer, nicht Element', async () => {
+		const d = deps({
+			pdfVerarbeiten: vi.fn(async () => ({ ok: true as const, bild: Buffer.from('bild'), ersteSeite: Buffer.from('s1'), seiten: 1, text: null })),
+			storePdf: vi.fn(async () => 'a.pdf'),
+			storeReceiptImage: vi.fn(async () => ({ imagePath: 'a.webp', thumbPath: 'a.thumb.webp', width: 300 })),
+			vorab: vi.fn(async () => null)
+		});
+		expect(await nimmBildAuf(bild({ bytes: Buffer.from('%PDF-1.4 x') }), d)).toEqual({ art: 'aufgenommen', receiptId: 'r1' });
+	});
+});
+
+describe('nimmBildAuf: Haushalt und privat aus der Bildunterschrift (0.16.0)', () => {
+	const ZWEI: Haushalt[] = [
+		{ householdId: 'h-muster', name: 'Haushalt Musterhaus', stichwort: 'musterhaus', rolle: 'besitzer', standard: true },
+		{ householdId: 'h-erika', name: 'Haushalt Erikaweg', stichwort: 'erika-weg', rolle: 'bon_scanner', standard: false }
+	];
+	const mitZwei = (ueber: Record<string, unknown> = {}) =>
+		deps({ nutzerZuMatrixId: nutzerMit(ZWEI), alleStichwoerter: vi.fn(async () => ['musterhaus', 'erika-weg', 'nachbarn']), ...ueber });
+
+	it('ohne Unterschrift: Standardhaushalt, geteilt, und die Antwort nennt ihn', async () => {
+		const d = mitZwei();
+		const r = await nimmBildAuf(bild(), d);
+		expect(d.legeBonAn).toHaveBeenCalledWith(expect.objectContaining({ householdId: 'h-muster', privat: false }));
+		expect(r).toEqual({ art: 'aufgenommen', receiptId: 'r1', haushaltName: 'Haushalt Musterhaus' });
+	});
+
+	it('Stichwort eines eigenen Haushalts → legeBonAn mit dessen householdId', async () => {
+		const d = mitZwei();
+		await nimmBildAuf(bild({ beschriftung: 'Wocheneinkauf erika-weg' }), d);
+		expect(d.legeBonAn).toHaveBeenCalledWith(expect.objectContaining({ householdId: 'h-erika', privat: false }));
+	});
+
+	it('privat im eigenen Haushalt → privat', async () => {
+		const d = mitZwei();
+		await nimmBildAuf(bild({ beschriftung: 'musterhaus privat' }), d);
+		expect(d.legeBonAn).toHaveBeenCalledWith(expect.objectContaining({ householdId: 'h-muster', privat: true }));
+	});
+
+	it.each(['erika-wge', 'nachbarn', 'musterhaus erika-weg'])(
+		'%s → falsches_stichwort mit den eigenen Stichwoertern, nichts gespeichert',
+		async (text) => {
+			const d = mitZwei();
+			const r = await nimmBildAuf(bild({ beschriftung: text }), d);
+			expect(r).toMatchObject({ art: 'falsches_stichwort', gueltig: ['musterhaus', 'erika-weg'] });
+			expect(d.storeReceiptImage).not.toHaveBeenCalled();
+			expect(d.legeBonAn).not.toHaveBeenCalled();
+		}
+	);
+
+	it('fremdes Stichwort: die Antwort nennt das Wort, nicht den fremden Haushalt', async () => {
+		const r = await nimmBildAuf(bild({ beschriftung: 'nachbarn' }), mitZwei());
+		expect(r).toEqual({ art: 'falsches_stichwort', gueltig: ['musterhaus', 'erika-weg'], wort: 'nachbarn' });
+	});
+
+	it('zwei eigene Stichwoerter → mehrdeutig', async () => {
+		const r = await nimmBildAuf(bild({ beschriftung: 'musterhaus erika-weg' }), mitZwei());
+		expect(r).toMatchObject({ art: 'falsches_stichwort', mehrdeutig: true });
+	});
+
+	it('Bon-Scanner + privat → scanner_privat, nichts gespeichert', async () => {
+		const d = mitZwei();
+		const r = await nimmBildAuf(bild({ beschriftung: 'erika-weg privat' }), d);
+		expect(r).toEqual({ art: 'scanner_privat' });
+		expect(d.storeReceiptImage).not.toHaveBeenCalled();
+		expect(d.legeBonAn).not.toHaveBeenCalled();
+	});
+
+	it('bei nur einem Haushalt nennt die Antwort keinen Namen', async () => {
+		const r = await nimmBildAuf(bild(), deps());
+		expect(r).toEqual({ art: 'aufgenommen', receiptId: 'r1' });
+	});
+
+	it('gekoppelt, aber ohne jede Mitgliedschaft → nicht_gekoppelt', async () => {
+		const d = deps({ nutzerZuMatrixId: nutzerMit([]) });
+		expect(await nimmBildAuf(bild(), d)).toEqual({ art: 'nicht_gekoppelt' });
+		expect(d.storeReceiptImage).not.toHaveBeenCalled();
 	});
 });

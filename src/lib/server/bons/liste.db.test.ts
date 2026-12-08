@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { categories, receipts, receiptItems } from '$lib/server/db/schema';
 import { testHaushalt, zurueckgerollt, type Tx } from '$lib/server/db/testdaten';
-import { listeLaden, kategorienStandLaden, type ReceiptStatus } from './liste';
+import { listeLaden, kategorienStandLaden, bonAnlegen, type ReceiptStatus } from './liste';
+import { eq } from 'drizzle-orm';
 
 /**
  * listeLaden gegen die Test-Datenbank — hinter RUN_DB_TESTS=1, zurueckgerollt:
@@ -44,7 +45,7 @@ describe.skipIf(AUS)('listeLaden gegen die Test-Datenbank', () => {
 
 			const { bons, zaehler } = await listeLaden(tx as never, ich.k, { status: 'alle', monat: null, haendler: null, suche: null });
 			expect(Object.fromEntries(bons.map((b) => [b.id, b.positionen]))).toEqual({ [offen]: 2, [fertig]: 1, [wartet]: 0, [gescheitert]: 0 });
-			expect(zaehler).toEqual({ brauchtDich: 2, wirdGelesen: 1, fehlgeschlagen: 1, bestaetigt: 1, papierkorb: 1 });
+			expect(zaehler).toEqual({ brauchtDich: 2, wirdGelesen: 1, fehlgeschlagen: 1, bestaetigt: 1, papierkorb: 1, anfragen: 0, eingang: 0, posteingang: 2 });
 		});
 	});
 });
@@ -82,4 +83,43 @@ describe.skipIf(AUS)('kategorienStandLaden (zurueckgerollt)', () => {
 			expect(await kategorienStandLaden(tx as never, k)).toEqual({ mitKategorie: 2, gesamt: 3 });
 		});
 	});
+});
+
+describe.skipIf(process.env.RUN_DB_TESTS !== '1')('bonAnlegen: Sichtbarkeit (0.16.0)', () => {
+	const anlegen = (tx: Tx, k: { haushaltId: string; nutzerId: string }, privat?: boolean) =>
+		bonAnlegen(tx as never, { ...k, rolle: 'mitglied' }, { imagePath: 'test/a.webp', thumbPath: 'test/a.thumb.webp', source: 'camera', privat });
+	const lies = async (tx: Tx, id: string) =>
+		(await tx.select({ s: receipts.sichtbarkeit, p: receipts.privatGewuenscht }).from(receipts).where(eq(receipts.id, id)))[0];
+
+	it('ohne privat ist ein neuer Bon geteilt', () =>
+		zurueckgerollt(async (tx) => {
+			const { haushaltId, nutzerId } = await testHaushalt(tx);
+			expect(await lies(tx, await anlegen(tx, { haushaltId, nutzerId }))).toEqual({ s: 'geteilt', p: null });
+		}));
+
+	it('mit privat privat und privat_gewuenscht=true', () =>
+		zurueckgerollt(async (tx) => {
+			const { haushaltId, nutzerId } = await testHaushalt(tx);
+			expect(await lies(tx, await anlegen(tx, { haushaltId, nutzerId }, true))).toEqual({ s: 'privat', p: true });
+		}));
+});
+
+describe.skipIf(process.env.RUN_DB_TESTS !== '1')('listeLaden: Bon-Scanner (0.16.0)', () => {
+	it('darfVerwerfen nur bei eigenen offenen Bons, nicht bei bestaetigten', () =>
+		zurueckgerollt(async (tx) => {
+			const { haushaltId, nutzerId } = await testHaushalt(tx, { rolle: 'bon_scanner' });
+			const k = { haushaltId, nutzerId, rolle: 'bon_scanner' as const };
+			const bon = async (status: ReceiptStatus) =>
+				(
+					await tx
+						.insert(receipts)
+						.values({ householdId: haushaltId, uploadedBy: nutzerId, imagePath: 'test/s.webp', thumbPath: 'test/s.thumb.webp', status, ...(status === 'verworfen' ? { statusVorVerwerfen: 'review' as const, verworfenAm: new Date() } : {}) })
+						.returning({ id: receipts.id })
+				)[0].id;
+			const offen = await bon('review');
+			const fertig = await bon('confirmed');
+			const { bons } = await listeLaden(tx as never, k, { status: 'alle', monat: null, haendler: null, suche: null });
+			const darf = Object.fromEntries(bons.map((b) => [b.id, b.darfVerwerfen]));
+			expect([darf[offen], darf[fertig]]).toEqual([true, false]);
+		}));
 });

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { erzeugeTesseractAnbieter } from './anbieter';
+import { erzeugeTesseractAnbieter, kurz } from './anbieter';
 import type { ExecFileImpl } from './lesen';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -178,5 +178,18 @@ describe('tesseractAnbieter mit Boxen', () => {
 		const ergebnis = await anbieter.lies('/bilder/leer.webp', { mitBoxen: true });
 
 		expect(ergebnis.status).toBe('nichtsGefunden');
+	});
+});
+
+describe('kurz', () => {
+	it('behaelt die Ecken (0.15.0) und laesst die Woerter weg', () => {
+		const ecken: [[number, number], [number, number], [number, number], [number, number]] = [[0, 2], [100, 0], [100, 30], [0, 32]];
+		const z = { text: 'BUTTER', confidence: 90, box: [0, 0, 100, 32] as [number, number, number, number], ecken, woerter: [] };
+		expect(kurz([z])).toStrictEqual([{ text: 'BUTTER', box: [0, 0, 100, 32], confidence: 90, ecken }]);
+	});
+
+	it('ohne Ecken kein Feld ecken (alte Laeufe, Tesseract)', () => {
+		const z = { text: 'BUTTER', confidence: null, box: [0, 0, 100, 32] as [number, number, number, number] };
+		expect(kurz([z])).toStrictEqual([{ text: 'BUTTER', box: [0, 0, 100, 32], confidence: null }]);
 	});
 });

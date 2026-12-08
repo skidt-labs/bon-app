@@ -85,11 +85,11 @@ describe('zaehlerAus', () => {
 			{ status: 'extracting', n: 1 },
 			{ status: 'confirmed', n: 42 }
 		]);
-		expect(z).toEqual({ brauchtDich: 8, wirdGelesen: 1, fehlgeschlagen: 1, bestaetigt: 42, papierkorb: 0 });
+		expect(z).toEqual({ brauchtDich: 8, wirdGelesen: 1, fehlgeschlagen: 1, bestaetigt: 42, papierkorb: 0, anfragen: 0, eingang: 0, posteingang: 8 });
 	});
 
 	it('ist ohne Bons ueberall 0', () => {
-		expect(zaehlerAus([])).toEqual({ brauchtDich: 0, wirdGelesen: 0, fehlgeschlagen: 0, bestaetigt: 0, papierkorb: 0 });
+		expect(zaehlerAus([])).toEqual({ brauchtDich: 0, wirdGelesen: 0, fehlgeschlagen: 0, bestaetigt: 0, papierkorb: 0, anfragen: 0, eingang: 0, posteingang: 0 });
 	});
 
 	it('zaehlt den Papierkorb eigens und nirgends sonst mit', () => {
@@ -97,7 +97,19 @@ describe('zaehlerAus', () => {
 			{ status: 'review', n: 2 },
 			{ status: 'verworfen', n: 3 }
 		]);
-		expect(z).toEqual({ brauchtDich: 2, wirdGelesen: 0, fehlgeschlagen: 0, bestaetigt: 0, papierkorb: 3 });
+		expect(z).toEqual({ brauchtDich: 2, wirdGelesen: 0, fehlgeschlagen: 0, bestaetigt: 0, papierkorb: 3, anfragen: 0, eingang: 0, posteingang: 2 });
+	});
+
+	// Abschlusspruefung R2a, I3: „Braucht dich“ ist genau, was der Filter darunter zeigt
+	// (review + failed). Verbindungsanfragen und Eingaenge haben im Posteingang eigene Karten und
+	// zaehlen nur in der Zahl am Posteingang.
+	it('R2a: Verbindungsanfragen zählen am Posteingang, nicht in brauchtDich', () => {
+		expect(zaehlerAus([{ status: 'review', n: 2 }], { anfragen: 1 })).toMatchObject({ brauchtDich: 2, anfragen: 1, posteingang: 3 });
+	});
+
+	it('R2a: Eingänge (offen + ungesehen) zählen am Posteingang, nicht in brauchtDich', () => {
+		const z = zaehlerAus([{ status: 'review', n: 1 }, { status: 'eingang', n: 2 }], { ungesehen: 1 });
+		expect(z).toMatchObject({ brauchtDich: 1, eingang: 3, posteingang: 4 });
 	});
 });
 
@@ -110,5 +122,17 @@ describe('bonAlsFehlgeschlagenMarkieren', () => {
 		await bonAlsFehlgeschlagenMarkieren(d, 'r1', 'Warteschlange weg', ['kein_bon_leer']);
 		expect(sets[0]).toEqual({ status: 'failed', failureReason: 'Warteschlange weg' });
 		expect(sets[1]).toEqual({ status: 'failed', failureReason: 'Warteschlange weg', needsReviewReason: ['kein_bon_leer'] });
+	});
+});
+
+describe('Filter „automatisch bestätigt“ (Erkennung optimieren, Regel B)', () => {
+	it('filterAusQuery kennt „automatisch“', () => {
+		const { filter, hinweise } = filterAusQuery(new URLSearchParams('status=automatisch'), standardPosteingang);
+		expect(filter.status).toBe('automatisch');
+		expect(hinweise).toEqual([]);
+	});
+
+	it("statusListe('automatisch') = ['confirmed']", () => {
+		expect(statusListe('automatisch')).toEqual(['confirmed']);
 	});
 });

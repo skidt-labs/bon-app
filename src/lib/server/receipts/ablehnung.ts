@@ -1,7 +1,7 @@
 import { error } from '@sveltejs/kit';
 
 /** Welcher Ausweg auf der Seite passt (Entwurf 2026-11-06-pruefhilfen, §4b). */
-export type AblehnCode = 'veraltet' | 'status' | 'doppel';
+export type AblehnCode = 'veraltet' | 'status' | 'doppel' | 'ziel' | 'abgeschickt';
 
 /**
  * Eine 409 beim Speichern oder Bestaetigen — mit Bon-Kennung und Grund im Protokoll (0.12.1).
@@ -22,6 +22,6 @@ export function ablehnen(
 }
 
 /** Protokollzeile, wenn „Meine Fassung speichern“ den Bestand ueberschrieben hat. */
-export function ueberschriebenProtokollieren(weg: 'speichern' | 'bestaetigen', bonId: string, z: { neu: number; geloescht: number }): void {
-	console.warn(`[api/receipts] ${weg} ${bonId} überschrieben (${z.neu} neu, ${z.geloescht} gelöscht)`);
+export function ueberschriebenProtokollieren(weg: 'speichern' | 'bestaetigen', bonId: string, z: { neu: number; geloescht: number; vormerkungen?: number }): void {
+	console.warn(`[api/receipts] ${weg} ${bonId} überschrieben (${z.neu} neu, ${z.geloescht} gelöscht${z.vormerkungen ? `, ${z.vormerkungen} Vormerkungen weg` : ''})`);
 }

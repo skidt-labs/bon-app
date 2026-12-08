@@ -5,6 +5,8 @@ import {
 	EINLADUNG_TOKEN_COOKIE,
 	EINLADUNG_COOKIE_TTL_S
 } from '$lib/server/haushalt/einladungen';
+import { haushaltWechseln } from '$lib/server/haushalt/mitglieder';
+import { SESSION_COOKIE } from '$lib/server/auth/session';
 import type { Actions, PageServerLoad } from './$types';
 
 export const load: PageServerLoad = async ({ params, locals, cookies }) => {
@@ -35,10 +37,15 @@ export const load: PageServerLoad = async ({ params, locals, cookies }) => {
 };
 
 export const actions: Actions = {
-	default: async ({ params, locals }) => {
+	default: async ({ params, locals, cookies }) => {
 		if (!locals.user) redirect(302, '/auth/login');
+		const info = await einladungPruefen(params.token);
 		const ergebnis = await einladungEinloesen(params.token, locals.user.id);
 		if (ergebnis !== 'ok') return fail(400, { ergebnis });
+		// Wer gerade beigetreten ist, will den neuen Haushalt sehen — diese Sitzung wechselt
+		// dorthin. Der Standard bleibt, wie einladungEinloesen ihn gesetzt hat.
+		const sitzung = cookies.get(SESSION_COOKIE);
+		if (info && sitzung) await haushaltWechseln(sitzung, locals.user.id, info.householdId);
 		redirect(303, '/settings/household');
 	}
 };

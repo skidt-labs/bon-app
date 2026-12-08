@@ -1,14 +1,27 @@
 <script lang="ts">
 	import Symbol from './Symbol.svelte';
-	import { SEITEN, type SeitenId } from './navigation';
+	import { seitenFuer, type SeitenId } from './navigation';
+	import Haushaltswechsler from './Haushaltswechsler.svelte';
 	import { leisteOffen, leisteSetzen } from './zustand';
 
 	let {
 		aktiv,
 		zaehler,
 		nutzer,
-		haushalt
-	}: { aktiv: SeitenId | null; zaehler: number; nutzer: string; haushalt: string | null } = $props();
+		haushalt,
+		haushalte = [],
+		haushaltId = null,
+		rolle = null
+	}: {
+		aktiv: SeitenId | null;
+		zaehler: number;
+		nutzer: string;
+		haushalt: string | null;
+		haushalte?: { id: string; name: string }[];
+		haushaltId?: string | null;
+		rolle?: string | null;
+	} = $props();
+	const seiten = $derived(seitenFuer(rolle));
 
 	// Serverseitig gerendert ist die Leiste zu; der gemerkte Zustand kommt erst im
 	// Browser dazu. Der kurze Sprung beim ersten Laden ist der Preis dafuer, dass die
@@ -52,13 +65,15 @@
 		{#if offen}
 			<span class="min-w-0">
 				<span class="block text-base font-extrabold tracking-tight">Bon-App</span>
-				{#if haushalt}<span class="block truncate text-xs font-semibold text-leise">{haushalt}</span>{/if}
+				{#if haushalte.length > 1}
+					<Haushaltswechsler {haushalte} {haushaltId} klasse="mt-0.5" />
+				{:else if haushalt}<span class="block truncate text-xs font-semibold text-leise">{haushalt}</span>{/if}
 			</span>
 		{/if}
 	</div>
 
 	<nav class="flex flex-col gap-1.5" class:items-center={!offen}>
-		{#each SEITEN as seite (seite.id)}
+		{#each seiten as seite (seite.id)}
 			{@const ist = seite.id === aktiv}
 			<a
 				href={seite.weg}

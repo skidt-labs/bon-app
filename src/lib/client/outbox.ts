@@ -1,3 +1,5 @@
+import type { Grund } from '$lib/bons/hinweise';
+
 /**
  * Offline-Warteschlange für Bon-Fotos.
  *
@@ -22,9 +24,21 @@ const DB_VERSION = 1;
 /** Ein aufgeschobener Upload, wie er in IndexedDB liegt. */
 type OutboxEntry = {
 	id: number;
+	/**
+	 * Fester Schluessel dieses Fotos (0.14.0) — bei jedem Sendeversuch derselbe, damit der Server
+	 * ein doppelt angekommenes Foto erkennt (api/receipts). Aeltere Eintraege haben keinen.
+	 */
+	uploadId?: string;
 	blob: Blob;
 	source: 'camera' | 'upload';
 	createdAt: number;
+	/**
+	 * 0.16.0: Haushalt und Schalter „privat“ vom AUFNAHMEZEITPUNKT. Wird erst spaeter gesendet
+	 * (offline), gilt trotzdem, was beim Fotografieren eingestellt war. Aeltere Eintraege ohne
+	 * Feld landen im aktiven Haushalt, geteilt.
+	 */
+	haushaltId?: string;
+	privat?: boolean;
 	/**
 	 * WEM das Foto gehoert — die Nutzer-Id aus der Sitzung, in der es aufgenommen wurde.
 	 *
@@ -135,11 +149,14 @@ export function tx<T>(mode: IDBTransactionMode, fn: (store: IDBObjectStore) => I
 export async function enqueueUpload(
 	blob: Blob,
 	source: 'camera' | 'upload',
-	nutzerId: string
+	nutzerId: string,
+	aufnahme: { haushaltId?: string; privat?: boolean } = {}
 ): Promise<void> {
 	nutzerMerken(nutzerId);
 	try {
-		await tx('readwrite', (s) => s.add({ blob, source, createdAt: Date.now(), nutzerId }));
+		await tx('readwrite', (s) =>
+			s.add({ blob, source, createdAt: Date.now(), nutzerId, uploadId: crypto.randomUUID(), ...aufnahme })
+		);
 	} catch (err) {
 		// Der eine Fall, in dem ein aufgenommenes Foto tatsaechlich NICHT gesichert ist.
 		// Genau dann muss der Nutzer es unmissverstaendlich erfahren — die rohe
@@ -196,6 +213,18 @@ export type FlushResult = {
 	 * unter dem falschen Konto hochzuladen, nur in die andere Richtung.
 	 */
 	fremd: number;
+	/**
+	 * 0.16.0: aufgenommen in einem Haushalt, in dem der Nutzer inzwischen nicht mehr Mitglied
+	 * ist — PRIVAT im aktiven Haushalt angekommen. Muss gemeldet werden. Nur gesetzt, wenn > 0.
+	 */
+	umgeleitet?: number;
+	/**
+	 * 0.14.0: Bons, bei denen die Lesung beim Hochladen etwas vermisst (Endsumme, Datum, Text) —
+	 * die Scan-Seite zeigt daraus die Warnkarte. Nur gesetzt, wenn es welche gibt.
+	 */
+	hinweise?: { id: string; gruende: Grund[] }[];
+	/** Die Saetze des Servers zu endgueltigen Ablehnungen (z. B. „Das PDF ist passwortgeschützt.“). */
+	ablehnSaetze?: string[];
 };
 
 /**
@@ -288,6 +317,9 @@ async function flushIntern(
 	let rejected = 0;
 	let stored = 0;
 	let fremd = 0;
+	let umgeleitet = 0;
+	const hinweise: { id: string; gruende: Grund[] }[] = [];
+	const ablehnSaetze: string[] = [];
 
 	for (const entry of entries) {
 		// Nur die eigenen Fotos. Ein fremdes hochzuladen hiesse, es dem falschen
@@ -300,22 +332,48 @@ async function flushIntern(
 			fremd++;
 			continue;
 		}
-		const body = new FormData();
-		body.append('image', entry.blob, 'bon.webp');
-		body.append('source', entry.source ?? 'camera');
+		const formular = (e: Pick<OutboxEntry, 'haushaltId' | 'privat'>) => {
+			const body = new FormData();
+			body.append('image', entry.blob, 'bon.webp');
+			body.append('source', entry.source ?? 'camera');
+			if (entry.uploadId) body.append('upload_id', entry.uploadId);
+			if (e.haushaltId) body.append('haushalt', e.haushaltId);
+			if (e.privat) body.append('privat', '1');
+			return body;
+		};
 		try {
-			const res = await doFetch('/api/receipts', { method: 'POST', body });
+			let res = await doFetch('/api/receipts', { method: 'POST', body: formular(entry) });
+			// Abschlusspruefung I1: 403 heisst hier „im Aufnahme-Haushalt nicht mehr Mitglied".
+			// Nicht ewig wiederholen, nicht wegwerfen, nicht still GETEILT woanders ablegen:
+			// einmal neu, ohne Haushalt (= der aktive) und PRIVAT — sehen kann es dann nur der
+			// Hochlader, und die Meldung sagt, wo es liegt. Der Upload-Schluessel bleibt gleich.
+			let umgeleitetHier = false;
+			if (res.status === 403 && entry.haushaltId) {
+				umgeleitetHier = true;
+				res = await doFetch('/api/receipts', { method: 'POST', body: formular({ privat: true }) });
+			}
 			if (res.ok) {
 				// Der Server kann bestätigen, dass er den Bon hat, und gleichzeitig
 				// melden, dass die Auswertung nicht angelaufen ist. Beides heisst:
 				// aus der Warteschlange nehmen. Nur die Meldung an den Nutzer
 				// unterscheidet sich.
-				const koerper = (await res.json().catch(() => null)) as { queued?: unknown } | null;
+				const koerper = (await res.json().catch(() => null)) as {
+					id?: unknown;
+					queued?: unknown;
+					hinweis?: { gruende?: unknown };
+				} | null;
 				await tx('readwrite', (s) => s.delete(entry.id));
-				if (koerper?.queued === false) stored++;
+				const gruende = koerper?.hinweis?.gruende;
+				if (typeof koerper?.id === 'string' && Array.isArray(gruende) && gruende.length > 0) {
+					hinweise.push({ id: koerper.id, gruende: gruende as Grund[] });
+				}
+				if (umgeleitetHier) umgeleitet++;
+				else if (koerper?.queued === false) stored++;
 				else sent++;
 			} else if (PERMANENTLY_REJECTED.has(res.status)) {
 				// Der Server nimmt DIESES Bild nie an - erneutes Senden hilft nicht.
+				const satz = ((await res.json().catch(() => null)) as { message?: unknown } | null)?.message;
+				if (typeof satz === 'string' && satz.trim()) ablehnSaetze.push(satz);
 				await tx('readwrite', (s) => s.delete(entry.id));
 				rejected++;
 			} else {
@@ -328,7 +386,16 @@ async function flushIntern(
 		}
 	}
 
-	return { sent, kept, rejected, stored, fremd };
+	return {
+		sent,
+		kept,
+		rejected,
+		stored,
+		fremd,
+		...(umgeleitet ? { umgeleitet } : {}),
+		...(hinweise.length ? { hinweise } : {}),
+		...(ablehnSaetze.length ? { ablehnSaetze } : {})
+	};
 }
 
 /**
@@ -340,7 +407,10 @@ async function flushIntern(
  */
 export function describeFlush(result: FlushResult): string {
 	const parts: string[] = [];
-	if (result.rejected > 0) {
+	if (result.rejected > 0 && result.ablehnSaetze?.length) {
+		// Der Server hat gesagt, warum (z. B. ein PDF mit Passwort) — das ist genauer als jeder Sammelsatz.
+		parts.push(`${[...new Set(result.ablehnSaetze)].join(' ')} Die Datei wurde nicht übernommen.`);
+	} else if (result.rejected > 0) {
 		parts.push(
 			result.rejected === 1
 				? 'Ein Bon wurde vom Server abgelehnt (Bild unlesbar oder zu groß) und musste verworfen werden - bitte neu fotografieren.'
@@ -352,6 +422,13 @@ export function describeFlush(result: FlushResult): string {
 			result.stored === 1
 				? 'Ein Bon ist angekommen, die Auswertung ist aber nicht angelaufen - er steht im Posteingang als fehlgeschlagen.'
 				: `${result.stored} Bons sind angekommen, die Auswertung ist aber nicht angelaufen - sie stehen im Posteingang als fehlgeschlagen.`
+		);
+	}
+	if (result.umgeleitet) {
+		parts.push(
+			result.umgeleitet === 1
+				? 'Ein Bon stammt aus einem Haushalt, in dem du nicht mehr Mitglied bist - er liegt jetzt privat in deinem aktiven Haushalt.'
+				: `${result.umgeleitet} Bons stammen aus einem Haushalt, in dem du nicht mehr Mitglied bist - sie liegen jetzt privat in deinem aktiven Haushalt.`
 		);
 	}
 	if (result.kept > 0) {
@@ -392,6 +469,6 @@ export function autoSyncMessage(result: FlushResult): string | null {
 	// `fremd` gehoert dazu: ein Foto, das dauerhaft liegenbleibt, weil es jemand
 	// anderem gehoert, waere sonst genau der stille Zustand, den der automatische
 	// Abgleich vermeiden soll.
-	if (result.rejected > 0 || result.stored > 0 || result.fremd > 0) return describeFlush(result);
+	if (result.rejected > 0 || result.stored > 0 || result.fremd > 0 || result.umgeleitet) return describeFlush(result);
 	return null;
 }

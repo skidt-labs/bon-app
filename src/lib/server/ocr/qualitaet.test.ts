@@ -288,3 +288,20 @@ describe('pruefeOcrQualitaet — angeschnittene Fotos', () => {
 		expect(q.brauchbar).toBe(false);
 	});
 });
+
+describe('pruefeOcrQualitaet — Ueberhang nur aus echten Betraegen (Erkennung optimieren, 08.12.2026)', () => {
+	// Gemessen an den Bons, die an der Vorpruefung scheiterten: PaddleOCR klebt das
+	// Steuerkennzeichen an den Preis („2,49A“). Solche Preise zaehlten fuer den Ueberhang
+	// nicht mit — dann ueberragte die Endsumme scheinbar alle uebrigen Betraege.
+	it('zaehlt Preise mit angeklebtem Steuerkennzeichen beim Ueberhang mit', () => {
+		const text = 'Musterladen\nBrot 2,49A\nMilch 1,19\nKäse 3,29B\nÄpfel 2,99B\nButter 1,99A\nSUMME EUR 11,95\n';
+		expect(pruefeOcrQualitaet(text).brauchbar).toBe(true);
+	});
+
+	// Kartenzahlungs-Fuss: „AS-Zeit 11.11. 0007500“ — der Datumsrest „11.11.“ ist kein
+	// Betrag von 11,11 und darf einen kleinen Bon nicht beherrschen.
+	it('haelt einen Datumsrest mit Schlusspunkt nicht fuer einen Betrag', () => {
+		const text = 'Musterladen\nSchrauben 0,29\nDübel 0,49\nSUMME EUR 0,78\nKarte EUR 0,78\nAS-Zeit 11.11. 0007500\n';
+		expect(pruefeOcrQualitaet(text).brauchbar).toBe(true);
+	});
+});

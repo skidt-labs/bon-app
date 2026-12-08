@@ -1,11 +1,14 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import Symbol from './Symbol.svelte';
-	import { SEITEN, HANDY_ZIELE, type SeitenId } from './navigation';
+	import { SEITEN, handyZieleFuer, seitenFuer, type SeitenId } from './navigation';
 	import { uebergeben, type Quelle } from '$lib/client/scannen/uebergabe';
 	import { leistenTransform } from './zoom';
 
-	let { aktiv, zaehler }: { aktiv: SeitenId | null; zaehler: number } = $props();
+	let { aktiv, zaehler, rolle = null }: { aktiv: SeitenId | null; zaehler: number; rolle?: string | null } = $props();
+	// 0.16.0: Der Bon-Scanner hat drei Plaetze statt fuenf (navigation.ts).
+	const ziele = $derived(handyZieleFuer(rolle));
+	const seiten = $derived(seitenFuer(rolle));
 
 	/** Die Knoepfe Kamera und Datei: Fotos an /scan uebergeben, dort geht es gleich
 	    ins Zuschneiden. Den Wert leeren, sonst feuert dieselbe Datei kein zweites change. */
@@ -53,11 +56,11 @@
      `transform-origin: 0 100%` gehoert zur Zoom-Verschiebung (zoom.ts). -->
 <nav
 	bind:this={leiste}
-	class="fixed inset-x-0 bottom-0 z-20 grid grid-cols-5 border-t border-linie bg-papier px-1 pt-2 lg:hidden"
-	style="padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 10px); transform-origin: 0 100%"
+	class="fixed inset-x-0 bottom-0 z-20 grid border-t border-linie bg-papier px-1 pt-2 lg:hidden"
+	style="grid-template-columns: repeat({ziele.length}, minmax(0, 1fr)); padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 10px); transform-origin: 0 100%"
 	aria-label="Hauptnavigation"
 >
-	{#each HANDY_ZIELE as platz (platz)}
+	{#each ziele as platz (platz)}
 		{#if platz === 'kamera' || platz === 'datei'}
 			{@const kamera = platz === 'kamera'}
 			<!-- Die Eingabe steckt im <label>: ein Tipp irgendwo auf den Platz oeffnet sie.
@@ -87,7 +90,7 @@
 				{:else}
 					<input
 						type="file"
-						accept="image/*"
+						accept="image/*,application/pdf"
 						multiple
 						class="sr-only"
 						onchange={(e) => gewaehlt(e, 'upload')}
@@ -95,7 +98,7 @@
 				{/if}
 			</label>
 		{:else}
-			{@const seite = SEITEN.find((s) => s.id === platz)!}
+			{@const seite = seiten.find((s) => s.id === platz) ?? SEITEN.find((s) => s.id === platz)!}
 			{@const ist = seite.id === aktiv}
 			<a
 				href={seite.weg}

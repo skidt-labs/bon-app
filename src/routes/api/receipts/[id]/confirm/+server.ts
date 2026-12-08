@@ -9,9 +9,12 @@ import {
 	lernenNachtragen,
 	originalBeimEintragen,
 	KorrekturVerfehlt,
+	ZIEL_GESPERRT,
 	type Gelerntes
 } from '$lib/server/receipts/korrekturen';
 import { ablehnen, ueberschriebenProtokollieren } from '$lib/server/receipts/ablehnung';
+import { ZuordnungAbgewiesen, type AbschickErgebnis } from '$lib/server/zuordnung/senden';
+import { ABGESCHICKT } from '$lib/server/zuordnung/sperren';
 import type { RequestHandler } from './$types';
 
 /**
@@ -57,20 +60,33 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
 	const doppelVon = await originalBeimEintragen(receipt, geparst.data);
 
 	let gelernt: Gelerntes[] = [];
+	// R2a: was beim Bestaetigen an verbundene Haushalte ging (oder wegfiel).
+	let zuordnung: AbschickErgebnis | undefined;
+	// R2a: „Meine Fassung speichern“ laesst Vormerkungen wegfallen — so viele (Hinweis der Seite).
+	let vormerkungenWeg = 0;
 	try {
 		gelernt = await db.transaction((tx) =>
 			korrekturenAnwenden(tx, receipt.id, geparst.data, {
 				bestaetigen: doppelVon === null,
 				userId: locals.user!.id,
+				k: locals.zugriff!,
+				beimAbschicken: (e) => (zuordnung = e),
 				ausStatus: receipt.status,
 				doppelVon,
-				beimUeberschreiben: (z) => ueberschriebenProtokollieren('bestaetigen', receipt.id, z)
+				beimUeberschreiben: (z) => {
+					ueberschriebenProtokollieren('bestaetigen', receipt.id, z);
+					vormerkungenWeg = z.vormerkungen;
+				}
 			})
 		);
 	} catch (err) {
+		if (err instanceof ZuordnungAbgewiesen) error(err.status, err.message);
 		if (err instanceof KorrekturVerfehlt) {
 			// Status geaendert: nur Neuladen hilft. Zeilen passen nicht: die Seite bietet
 			// „Meine Fassung speichern“ an (ueberschreiben, Entwurf 2026-11-06-pruefhilfen, §4b).
+			// R2a: Bon von einem anderen Haushalt — nur die Kategorie ist aenderbar.
+			if (err.art === 'ziel') ablehnen('bestaetigen', receipt.id, err.message, 'ziel', ZIEL_GESPERRT);
+			if (err.art === 'abgeschickt') ablehnen('bestaetigen', receipt.id, err.message, 'abgeschickt', ABGESCHICKT);
 			if (err.art === 'status') ablehnen('bestaetigen', receipt.id, err.message, 'status', 'Dieser Bon hat sich gerade geändert. Bitte die Seite neu laden.');
 			ablehnen('bestaetigen', receipt.id, err.message, 'veraltet', 'Dieser Bon wurde inzwischen anderswo geändert — vielleicht in einem anderen Fenster.');
 		}
@@ -81,5 +97,6 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
 	// Regel, damit derselbe Artikel beim naechsten Bon ohne Modellaufruf einsortiert wird.
 	await lernenNachtragen(receipt.id, gelernt);
 
-	return json(doppelVon ? { ok: true, doppelt: true } : { ok: true });
+	const hinweis = vormerkungenWeg > 0 ? { vormerkungenWeg } : {};
+	return json(doppelVon ? { ok: true, doppelt: true, ...hinweis } : { ok: true, ...(zuordnung ? { zuordnung } : {}), ...hinweis });
 };

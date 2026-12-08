@@ -7,7 +7,7 @@ import { selbstbedienungLesen } from '$lib/server/betrieb/verwaltung';
 import { users } from '$lib/server/db/schema';
 import { oidcFehlerMeldung } from '$lib/server/auth/oidc-fehler';
 import { erstanmeldungAnlegen, mitgliedschaftWiederherstellen } from '$lib/server/household';
-import { mitgliedschaftLaden } from '$lib/server/haushalt/mitglieder';
+import { mitgliedschaftenLaden } from '$lib/server/haushalt/mitglieder';
 import { EINLADUNG_TOKEN_COOKIE } from '$lib/server/haushalt/einladungen';
 import type { RequestHandler } from './$types';
 
@@ -109,13 +109,14 @@ export const GET: RequestHandler = async ({ url, cookies }) => {
 		// keine Sitzung, und jede Seite warf ihn zurueck zur Anmeldung: dauerhaft im
 		// Kreis, exakt der Zustand, den der Kommentar oben fuer die Erstanmeldung
 		// verhindern soll — nur fuer den anderen Fall. Die Regel gilt fuer JEDE
-		// erfolgreiche Anmeldung: sie endet mit genau einer Mitgliedschaft. Fehlt sie,
+		// erfolgreiche Anmeldung: sie endet mit mindestens einer Mitgliedschaft. Fehlt sie,
 		// bekommt der Nutzer dieselbe Behandlung wie eine Erstanmeldung, nur ohne sich
 		// selbst neu anzulegen — das macht ihn wieder handlungsfaehig, insbesondere
 		// faehig, eine neue Einladung anzunehmen (die setzt ebenfalls eine Sitzung
 		// voraus, die es ohne Mitgliedschaft nicht gibt).
-		const mitgliedschaft = await mitgliedschaftLaden(userId);
-		if (!mitgliedschaft) {
+		// Seit 0.16.0 genuegt irgendeine Mitgliedschaft; welche gilt, entscheidet validateSession.
+		const mitgliedschaften = await mitgliedschaftenLaden(userId);
+		if (mitgliedschaften.length === 0) {
 			try {
 				await mitgliedschaftWiederherstellen(userId, profile.name);
 			} catch (err) {

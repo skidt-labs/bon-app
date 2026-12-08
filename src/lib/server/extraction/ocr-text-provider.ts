@@ -199,6 +199,9 @@ function entferneUnbelegtePfandzeilen(
   return { items: bereinigt, warnings };
 }
 
+/** Hinweis, wenn das Modell ein Kaufdatum nennt, das im OCR-Text nicht steht (strichcode-datum.ts nimmt ihn zurück). */
+export const KAUFDATUM_VERWORFEN = 'Kaufdatum verworfen: im gelesenen Text steht keines — bitte beim Prüfen eintragen.';
+
 /** Wohin der Textweg den OCR-Text schickt — der Mac oder die Reserve (Entwurf 2026-10-01). */
 export type TextModellZiel = {
   id: string;
@@ -339,7 +342,7 @@ export async function frageTextModell(
   // beim Pruefen auf, ein erfundenes Datum landet unbemerkt im falschen Monat.
   if (!qualitaet.hatDatum && receipt.purchasedAt !== null) {
     receipt.purchasedAt = null;
-    warnings.push('Kaufdatum verworfen: im gelesenen Text steht keines — bitte beim Prüfen eintragen.');
+    warnings.push(KAUFDATUM_VERWORFEN);
   }
 
   const servedModel =
@@ -410,21 +413,38 @@ export function createOcrTextProvider(opts: {
     id: anbieterId,
     model: opts.model,
     async extract(image, signal, extraOpts) {
-      const ocrErgebnis = await ocr.lies(image, {
-        timeoutMs: opts.ocrTimeoutMs,
-        mitBoxen: opts.mitBoxen
-      });
+      // 0.14.0: die Lesung vom Hochladen fuer genau dieses Bild — dann nicht noch einmal lesen.
+      const vorab = extraOpts?.vorab;
+      const ocrErgebnis = vorab
+        ? null
+        : await ocr.lies(image, {
+            timeoutMs: opts.ocrTimeoutMs,
+            mitBoxen: opts.mitBoxen
+          });
 
       // Die Laufdaten stehen auf ALLEN drei Zustaenden — deshalb hier, VOR der
       // Fallunterscheidung, und auch an beide Fehler weitergereicht: ein Bon, der an
       // der OCR scheitert, ist der Fall, in dem die Frage "welche Engine war das?"
       // am dringendsten ist.
-      const lauf = laufDatenAus(ocrErgebnis);
+      const lauf = vorab ? vorab.lauf : laufDatenAus(ocrErgebnis!);
       // Die Zeilen gibt es nur bei mitBoxen UND wenn die Engine sie lieferte; sonst
       // null — nicht [], siehe ExtractionResult.ocrZeilen.
-      const zeilen = ocrErgebnis.status === 'gelesen' && ocrErgebnis.zeilen ? kurz(ocrErgebnis.zeilen) : null;
+      const zeilen = vorab
+        ? vorab.zeilen
+        : ocrErgebnis!.status === 'gelesen' && ocrErgebnis!.zeilen
+          ? kurz(ocrErgebnis!.zeilen)
+          : null;
 
-      if (ocrErgebnis.status === 'werkzeugKaputt') {
+      // Eine brauchbare Textebene eines PDF-Bons geht vor (sie ist exakt). Die OCR hat dann
+      // nur die Zeilen fuer die Markierung geliefert — scheitert sie, liest das Modell trotzdem.
+      const pdfText = extraOpts?.pdfText?.trim() ? extraOpts.pdfText : null;
+      const pdfQualitaet = pdfText !== null ? pruefeOcrQualitaet(pdfText) : null;
+      if (pdfText !== null && pdfQualitaet?.brauchbar) {
+        const antwort = await modellAufruf(pdfText, pdfQualitaet, signal, extraOpts?.frist);
+        return { ...antwort, ocrText: pdfText, ocr: lauf, ocrZeilen: zeilen };
+      }
+
+      if (ocrErgebnis?.status === 'werkzeugKaputt') {
         throw new OcrWerkzeugKaputtError(
           ocrErgebnis.grund,
           lauf,
@@ -435,7 +455,7 @@ export function createOcrTextProvider(opts: {
       // "nichtsGefunden" (sauberer Lauf, aber nur Leerraum) fällt bei der
       // Qualitätsprüfung ohnehin durch (0 Beträge) — als leerer Text durch dieselbe
       // Prüfung geschickt, statt einen vierten Fall extra zu behandeln.
-      const text = ocrErgebnis.status === 'gelesen' ? ocrErgebnis.text : '';
+      const text = vorab ? vorab.text : ocrErgebnis!.status === 'gelesen' ? ocrErgebnis!.text : '';
       const qualitaet = pruefeOcrQualitaet(text);
       if (!qualitaet.brauchbar && !extraOpts?.ohneVorpruefung) {
         throw new BonUnlesbarError(text, qualitaet, lauf, zeilen);

@@ -67,4 +67,18 @@ describe('randPreiseAnwenden', () => {
 		expect(eingabe[0].totalPriceCents).toBe(379);
 		expect(items[0].lineNo).toBe(4);
 	});
+
+	// Erkennung optimieren (08.12.2026): Manche Kassen drucken die Steuer als Ziffer direkt hinter
+	// den Preis („2.992“ = 2,99 € mit Steuersatz 2). Ohne Abtrennen fand sich kein Randbetrag.
+	it('liest einen Randbetrag mit angeklebter Steuerziffer', () => {
+		const z = [k('APFELSCHORLE 6X1,0L', 10, 100, 200), k('2.992', 400, 100), k('BREZELN', 10, 130, 150), k('3,691', 400, 130)];
+		const { items } = randPreiseAnwenden([pos('APFELSCHORLE', 450), pos('BREZELN', 369)], z);
+		expect(items.map((i) => i.totalPriceCents)).toEqual([299, 369]);
+	});
+
+	it('haelt ein Gewicht mit drei Nachkommastellen nicht fuer Preis plus Steuerziffer', () => {
+		const z = [k('BANANEN', 10, 100, 200), k('0,470', 250, 100), k('1,41', 400, 100)];
+		const { items } = randPreiseAnwenden([pos('BANANEN', 141)], z);
+		expect(items[0].totalPriceCents).toBe(141);
+	});
 });

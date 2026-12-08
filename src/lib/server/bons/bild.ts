@@ -10,19 +10,21 @@
  * nichts oder scheitert die Datenbank, werden die gerade gespeicherten Dateien wieder geloescht —
  * sonst blieben sie verwaist liegen (Sammelfassung 4.1).
  */
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, sql } from 'drizzle-orm';
 import type { db as Db } from '$lib/server/db';
 import { receipts, receiptItems, extractionRuns } from '$lib/server/db/schema';
 import { bonLaden, bonAlsFehlgeschlagenMarkieren } from '$lib/server/bons/liste';
 import { inPapierkorbLegen } from '$lib/server/bons/papierkorb';
-import { NICHT_BERECHTIGT, passtErwartung, pruefePaar, vergleichLaden, type Erwartet, type VergleichFehler } from '$lib/server/bons/vergleich';
+import { NICHT_BERECHTIGT, hatBild, passtErwartung, pruefePaar, vergleichLaden, type Erwartet, type VergleichFehler } from '$lib/server/bons/vergleich';
 import { darfBonVerwerfen, type Zugriffskontext } from '$lib/server/zugriff/kontext';
 import { enqueueExtraction } from '$lib/server/queue/boss';
+import { hatAbgeschickte, ohneAbgeschickte, vormerkungenAnzahl, ABGESCHICKT } from '$lib/server/zuordnung/sperren';
 import { ordneZeilenZu } from '$lib/server/ocr/zuordnung';
 import { storeReceiptImage, loescheBilder, istSystemfehler, leseBild } from '$lib/server/storage/images';
 
 type Verbindung = typeof Db;
-export type BildErgebnis = { ok: true } | { ok: false; status: 403 | 404 | 409; meldung: string };
+/** `vormerkungenWeg` (R2a): so viele Vormerkungen fallen beim Neulesen weg — nur gesetzt, wenn es welche gab. */
+export type BildErgebnis = { ok: true; vormerkungenWeg?: number } | { ok: false; status: 403 | 404 | 409; meldung: string };
 export type BildDeps = {
 	speichern: (buf: Buffer, at: Date) => Promise<{ imagePath: string; thumbPath: string; width: number }>;
 	loeschen: (pfade: string[]) => Promise<void>;
@@ -41,23 +43,32 @@ export class BildSpeicherFehler extends Error {
 }
 
 type Bon = NonNullable<Awaited<ReturnType<typeof bonLaden>>>;
+/** Ein Bon mit Foto — nur der laesst sich bearbeiten (R2a: Ziel-Bons haben keins). */
+type BonMitBild = Bon & { imagePath: string; thumbPath: string };
 
 async function bearbeitbarerBon(
 	d: Verbindung,
 	k: Zugriffskontext,
 	bonId: string
-): Promise<{ bon: Bon; fehler: null } | { bon: null; fehler: BildErgebnis }> {
+): Promise<{ bon: BonMitBild; fehler: null } | { bon: null; fehler: BildErgebnis }> {
 	const bon = await bonLaden(d, k, bonId);
 	if (!bon) return { bon: null, fehler: { ok: false, status: 404, meldung: 'Bon nicht gefunden' } };
+	// R2a: ein Ziel-Bon hat kein Foto, also auch nichts zu bearbeiten.
+	if (!hatBild(bon)) return { bon: null, fehler: { ok: false, status: 404, meldung: 'Dieser Bon hat kein Bild.' } };
 	if (!darfBonVerwerfen(k, bon.uploadedBy)) {
 		return { bon: null, fehler: { ok: false, status: 403, meldung: 'Das darf nur, wer den Bon hochgeladen hat, oder der Verwalter.' } };
 	}
+	// 0.14.0: das Bild eines PDF-Bons ist aus dem PDF gerendert — bearbeitet stuende es neben
+	// einem PDF, das etwas anderes zeigt.
+	if (bon.pdfPath) return { bon: null, fehler: PDF_BON };
 	if (bon.status !== 'failed' && bon.status !== 'review') {
 		return {
 			bon: null,
 			fehler: { ok: false, status: 409, meldung: 'Das Bild lässt sich nur bei fehlgeschlagenen und zu prüfenden Bons bearbeiten.' }
 		};
 	}
+	// R2a: neu gelesen wuerden die Positionen neu geschrieben — nie bei abgeschickten.
+	if (await hatAbgeschickte(d, bon.id)) return { bon: null, fehler: { ok: false, status: 409, meldung: ABGESCHICKT } };
 	return { bon, fehler: null };
 }
 
@@ -76,18 +87,26 @@ type Pfade = { imagePath: string; thumbPath: string; originalImagePath: string |
  * ein anderer Tab kann den Bon zwischen Laden und Schreiben bearbeitet haben, und ist der schon
  * wieder gelesen, stimmt der Status wieder. false = der Bon hat sich geaendert, nichts geschrieben.
  */
-async function umstellen(d: Verbindung, bon: Bon, pfade: Pfade): Promise<boolean> {
+async function umstellen(d: Verbindung, bon: BonMitBild, pfade: Pfade): Promise<{ vormerkungenWeg: number } | null> {
 	return d.transaction(async (tx) => {
 		const getroffen = await tx
 			.update(receipts)
 			.set({ ...pfade, ...NEU_LESEN })
-			.where(and(eq(receipts.id, bon.id), eq(receipts.status, bon.status), eq(receipts.imagePath, bon.imagePath)))
-			.returning({ id: receipts.id });
-		if (getroffen.length !== 1) return false;
+			// R2a: dieselbe Sperre noch einmal im UPDATE — zwischen Pruefen und Schreiben kann abgeschickt worden sein.
+			.where(and(eq(receipts.id, bon.id), eq(receipts.status, bon.status), eq(receipts.imagePath, bon.imagePath), ohneAbgeschickte()))
+			.returning({
+				id: receipts.id,
+				// R2a: Vormerkungen fallen weg, wenn der Worker die Positionen neu schreibt; RETURNING sieht den Stand davor.
+				vormerkungenWeg: vormerkungenAnzahl()
+			});
+		if (getroffen.length !== 1) return null;
 		await tx.update(receiptItems).set({ ocrZeile: null }).where(eq(receiptItems.receiptId, bon.id));
-		return true;
+		return { vormerkungenWeg: getroffen[0].vormerkungenWeg ?? 0 };
 	});
 }
+
+/** `{ ok: true }`, mit der Zahl weggefallener Vormerkungen, wenn es welche gab. */
+const fertig = (weg: number): BildErgebnis => (weg > 0 ? { ok: true, vormerkungenWeg: weg } : { ok: true });
 
 /** Neu lesen wie „Erneut lesen": scheitert das Einreihen, steht der Bon auf fehlgeschlagen. */
 async function einreihen(d: Verbindung, bonId: string, deps: BildDeps) {
@@ -115,7 +134,7 @@ export async function bildErsetzen(
 		throw new BildSpeicherFehler(istSystemfehler(err));
 	}
 	const erstesMal = bon.originalImagePath === null;
-	let getroffen: boolean;
+	let getroffen: { vormerkungenWeg: number } | null;
 	try {
 		getroffen = await umstellen(d, bon, {
 			imagePath: neu.imagePath,
@@ -135,7 +154,7 @@ export async function bildErsetzen(
 	// Die Zwischenfassung einer frueheren Bearbeitung braucht niemand mehr — das Original bleibt.
 	if (!erstesMal) await deps.loeschen([bon.imagePath, bon.thumbPath]);
 	await einreihen(d, bon.id, deps);
-	return { ok: true };
+	return fertig(getroffen.vormerkungenWeg);
 }
 
 export async function originalWiederherstellen(
@@ -154,12 +173,19 @@ export async function originalWiederherstellen(
 	if (!getroffen) return GEAENDERT;
 	await deps.loeschen([bon.imagePath, bon.thumbPath]);
 	await einreihen(d, bon.id, deps);
-	return { ok: true };
+	return fertig(getroffen.vormerkungenWeg);
 }
 
 export type BildUebernehmenDeps = Pick<BildDeps, 'speichern' | 'loeschen'> & { lesen: (pfad: string) => Promise<Buffer> };
 
 const UEBERNEHMEN_STANDARD: BildUebernehmenDeps = { speichern: storeReceiptImage, loeschen: loescheBilder, lesen: leseBild };
+/** Bild bearbeiten, Original zurueck und Bild uebernehmen gibt es bei PDF-Bons nicht (0.14.0). */
+const PDF_BON: { ok: false; status: 409; meldung: string } = {
+	ok: false,
+	status: 409,
+	meldung: 'Bei einem PDF-Bon lässt sich das Bild nicht bearbeiten.'
+};
+
 const NUR_BESTAETIGT: VergleichFehler = { ok: false, status: 409, meldung: 'Das Bild lässt sich nur auf einen bestätigten Bon übernehmen.' };
 
 /** Bricht die Transaktion ab und traegt das Ergebnis heraus. */
@@ -201,6 +227,9 @@ export async function bildUebernehmen(
 	if (fehler) return fehler;
 	if (!darfBonVerwerfen(k, ziel.uploadedBy) || !darfBonVerwerfen(k, quelle.uploadedBy)) return NICHT_BERECHTIGT;
 	if (ziel.status !== 'confirmed') return NUR_BESTAETIGT;
+	if (ziel.pdfPath || quelle.pdfPath) return PDF_BON;
+	// R2a: die Quelle geht in den Papierkorb — nie mit abgeschickten Positionen.
+	if (await hatAbgeschickte(d, quelle.id)) return { ok: false, status: 409, meldung: ABGESCHICKT };
 
 	let neu: Awaited<ReturnType<BildDeps['speichern']>>;
 	try {

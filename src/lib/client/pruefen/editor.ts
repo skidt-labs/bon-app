@@ -12,6 +12,7 @@
  */
 import { MONETAER, type LineType } from '$lib/bons/zeilenarten';
 import { wartetAufLesen } from '$lib/bons/anzeige';
+import type { ZeilenZuordnung } from './zuordnung';
 
 export { MONETAER, ART_TEXT, ZEILENARTEN, type LineType } from '$lib/bons/zeilenarten';
 
@@ -35,6 +36,12 @@ export type EditorZeile = {
 	 * Nur in der Ansicht, nie gesendet (`senden` listet die Felder ausdruecklich).
 	 */
 	geratenAus?: string | null;
+	/** R2a: vorgemerkt fuer diesen verbundenen Haushalt (id); null/fehlend = bei uns. Wird gesendet. */
+	fuer?: string | null;
+	/** R2a: die Zuordnung, an der die Zeile haengt (zuordnung.ts) — nur zum Anzeigen und Sperren. */
+	zuordnung?: ZeilenZuordnung | null;
+	/** R2a: zum gemeinsamen Zuordnen markiert — nur in der Ansicht. */
+	markiert?: boolean;
 };
 
 /** Die Kopfdaten in der Pruefansicht, wie sie gesendet werden. */

@@ -25,8 +25,15 @@ const tabellen: unknown[] = [];
 const bedingungen: unknown[] = [];
 /** Je UPDATE: lief es in der Transaktion (true) oder direkt auf der Verbindung (false)? */
 const inTransaktion: boolean[] = [];
+/** R2a: Lesen ueber Ketten (hatAbgeschickte: select().from().innerJoin().where().limit()) liefert hier nichts. */
+const leer = (): unknown =>
+	new Proxy(() => {}, {
+		get: (_z, p) => (p === 'then' ? (ja: (v: unknown) => unknown) => Promise.resolve([]).then(ja) : leer),
+		apply: () => leer()
+	});
 function verbindung(imTx: boolean): unknown {
 	return {
+		select: leer,
 		update: (tabelle: unknown) => ({
 			set: (set: Record<string, unknown>) => ({
 				where: (bedingung: unknown) => {
@@ -82,6 +89,15 @@ beforeEach(() => {
 });
 
 describe('bildErsetzen', () => {
+	it('R2a: ein Bon ohne Bild (Ziel-Bon) → 404, nichts gespeichert', async () => {
+		mocks.bon = bon({ imagePath: null, thumbPath: null });
+		const d = deps();
+		expect(await bildErsetzen(fakeDb, ich, 'r1', Buffer.from('x'), d)).toMatchObject({ ok: false, status: 404 });
+		expect(await originalWiederherstellen(fakeDb, ich, 'r1', d)).toMatchObject({ ok: false, status: 404 });
+		expect(d.speichern).not.toHaveBeenCalled();
+		expect(mocks.updates).toEqual([]);
+	});
+
 	it('meldet 404 und 403 wie beim Papierkorb', async () => {
 		mocks.bon = null;
 		expect(await bildErsetzen(fakeDb, ich, 'r1', Buffer.from('x'), deps())).toMatchObject({ ok: false, status: 404 });

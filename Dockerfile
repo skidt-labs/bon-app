@@ -20,7 +20,10 @@ ENV NODE_ENV=production
 # docs/superpowers/specs/2026-09-15-bon-app-lokale-auslesung-design.md, E1). Das Abbild
 # wird von bon-web, bon-worker und bon-matrix geteilt — nur bon-worker ruft Tesseract
 # tatsächlich auf, aber ein gemeinsames Abbild ist einfacher zu pflegen als drei.
-RUN apt-get update && apt-get install -y --no-install-recommends tini tesseract-ocr tesseract-ocr-deu \
+# poppler-utils (0.14.0): pdfinfo, pdftotext und pdftoppm fuer E-Bons als PDF
+# (src/lib/server/einlesen/pdf.ts). Gebraucht von bon-web (Upload) und bon-matrix (Bot),
+# vom Worker beim „Neu lesen“ eines PDF-Bons.
+RUN apt-get update && apt-get install -y --no-install-recommends tini tesseract-ocr tesseract-ocr-deu poppler-utils \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app/build ./build
 COPY --from=build /app/node_modules ./node_modules

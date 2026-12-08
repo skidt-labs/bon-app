@@ -15,6 +15,8 @@ export const GET: RequestHandler = async ({ params, url, locals }) => {
 	// `?vorschau`: das kleine Bild, das beim Speichern gleich mit entsteht (storeReceiptImage)
 	// — fuer die Bonliste, in der ein fehlgeschlagener Bon sonst nicht zu erkennen waere.
 	const pfad = url.searchParams.has('vorschau') ? row.thumbPath : row.imagePath;
+	// R2a: ein Ziel-Bon hat kein Foto — das ist kein Betriebsfehler, sondern sein Normalfall.
+	if (!pfad) error(404, 'Dieser Bon hat kein Bild');
 	let buf: Buffer;
 	try {
 		buf = await readFile(receiptPathFor(pfad));

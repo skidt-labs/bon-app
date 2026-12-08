@@ -253,6 +253,34 @@
       "when": 1793951948343,
       "tag": "0035_kategorien_umbau",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1793972178512,
+      "tag": "0036_pdf_path",
+      "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "7",
+      "when": 1796630429037,
+      "tag": "0037_haushalte",
+      "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "7",
+      "when": 1796642305861,
+      "tag": "0038_verbindungen_zuordnung",
+      "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "7",
+      "when": 1796716826166,
+      "tag": "0039_auto_bestaetigen",
+      "breakpoints": true
     }
   ]
 }

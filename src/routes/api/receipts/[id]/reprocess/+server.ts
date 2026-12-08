@@ -3,6 +3,7 @@ import { statusSperrText } from '$lib/bons/sperrtext';
 import { db } from '$lib/server/db';
 import { bonLaden, bonReaktivieren, bonAlsFehlgeschlagenMarkieren } from '$lib/server/bons/liste';
 import { enqueueExtraction } from '$lib/server/queue/boss';
+import { hatAbgeschickte, ABGESCHICKT } from '$lib/server/zuordnung/sperren';
 import type { RequestHandler } from './$types';
 
 /**
@@ -30,6 +31,9 @@ import type { RequestHandler } from './$types';
  * genau EINEN erlaubten Ausgangszustand strukturell aus, ohne dass eine der beiden
  * Bedingungen einzeln geprüft werden muss.
  */
+/** R2a: `vormerkungenWeg` — so viele Vormerkungen fallen beim Neulesen weg; nur, wenn es welche gab. */
+const weg = (n: number) => (n > 0 ? { vormerkungenWeg: n } : {});
+
 export const POST: RequestHandler = async ({ params, locals }) => {
 	if (!locals.user) error(401, 'Nicht angemeldet');
 	const k = locals.zugriff!;
@@ -50,6 +54,8 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 		if (receipt.status === 'review') {
 			error(409, 'Dieser Bon ist bereits ausgelesen und wartet auf Bestätigung.');
 		}
+		// R2a: noch fehlgeschlagen, aber nicht reaktiviert — abgeschickte Positionen sperren.
+		if (receipt.status === 'failed' && (await hatAbgeschickte(db, receipt.id))) error(409, ABGESCHICKT);
 		// Alles andere — wartet oder wird gelesen, Papierkorb, Doppel, oder ein Status, der sich
 		// zwischen dem UPDATE oben und diesem SELECT geaendert hat — sagt der gemeinsame
 		// Sperrtext. Vorher stand hier „(Status: verworfen)", ein Spaltenwert statt eines Satzes.
@@ -66,8 +72,8 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 		const reason = err instanceof Error ? err.message : String(err);
 		await bonAlsFehlgeschlagenMarkieren(db, reactivated.id, reason);
 		console.error('[api/receipts/reprocess] enqueue fehlgeschlagen', err);
-		return json({ id: reactivated.id, queued: false });
+		return json({ id: reactivated.id, queued: false, ...weg(reactivated.vormerkungenWeg) });
 	}
 
-	return json({ id: reactivated.id, queued: true });
+	return json({ id: reactivated.id, queued: true, ...weg(reactivated.vormerkungenWeg) });
 };

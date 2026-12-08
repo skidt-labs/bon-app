@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { eq } from 'drizzle-orm';
+import { asc, desc, eq, sql } from 'drizzle-orm';
 import { db } from '../db';
 import { sessions, users, householdMembers } from '../db/schema';
 import type { Rolle } from '$lib/server/haushalt/mitglieder';
@@ -33,10 +33,14 @@ export async function createSession(userId: string) {
 }
 
 export async function validateSession(sessionId: string): Promise<SessionUser | null> {
-	// Der Haushalt kommt aus household_members, nicht mehr aus users.householdId: die
-	// Mitgliedschaft ist jetzt die Wahrheit ueber Zugehoerigkeit UND Rolle. Ein Nutzer
-	// ohne Mitgliedschaft bekommt hier null — also keine Sitzung. Das ist richtig: ohne
-	// Haushalt gibt es nichts zu sehen.
+	// Der Haushalt kommt aus household_members: die Mitgliedschaft ist die Wahrheit ueber
+	// Zugehoerigkeit UND Rolle. Ein Nutzer ohne Mitgliedschaft bekommt hier null — also
+	// keine Sitzung. Das ist richtig: ohne Haushalt gibt es nichts zu sehen.
+	//
+	// Seit 0.16.0 kann es mehrere geben. Gewaehlt wird: der an der Sitzung gemerkte
+	// Haushalt (Wechsler), wenn der Mensch dort NOCH Mitglied ist; sonst der Standard;
+	// sonst der aelteste. Ein entzogener aktiver Haushalt faellt so von selbst auf den
+	// Standard zurueck, ohne dass jemand die Sitzung anfassen muss.
 	const [row] = await db
 		.select({
 			expiresAt: sessions.expiresAt,
@@ -51,7 +55,13 @@ export async function validateSession(sessionId: string): Promise<SessionUser | 
 		.from(sessions)
 		.innerJoin(users, eq(users.id, sessions.userId))
 		.innerJoin(householdMembers, eq(householdMembers.userId, users.id))
-		.where(eq(sessions.id, sessionId));
+		.where(eq(sessions.id, sessionId))
+		.orderBy(
+			sql`(${householdMembers.householdId} = ${sessions.haushaltId}) desc nulls last`,
+			desc(householdMembers.standard),
+			asc(householdMembers.beigetretenAm)
+		)
+		.limit(1);
 
 	if (!row) return null;
 	if (isExpired(row.expiresAt)) {

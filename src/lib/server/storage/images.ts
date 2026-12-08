@@ -82,7 +82,9 @@ export async function leseBild(relativ: string): Promise<Buffer> {
 
 export async function storeReceiptImage(
 	buf: Buffer,
-	at: Date
+	at: Date,
+	/** Woraus die Vorschau entsteht, wenn nicht aus dem Bild selbst — beim PDF die erste Seite (0.14.0). */
+	vorschau?: Buffer
 ): Promise<{ imagePath: string; thumbPath: string; width: number }> {
 	const year = String(at.getUTCFullYear());
 	const month = String(at.getUTCMonth() + 1).padStart(2, '0');
@@ -104,7 +106,7 @@ export async function storeReceiptImage(
 		.resize({ width: MAX_WIDTH, height: MAX_HEIGHT, fit: 'inside', withoutEnlargement: true })
 		.webp({ quality: 82 })
 		.toBuffer({ resolveWithObject: true });
-	const thumb = await sharp(buf)
+	const thumb = await sharp(vorschau ?? buf)
 		.rotate()
 		.resize({ width: THUMB_EDGE, height: THUMB_EDGE, fit: 'inside', withoutEnlargement: true })
 		.webp({ quality: 70 })
@@ -128,4 +130,22 @@ export async function storeReceiptImage(
 	}
 
 	return { imagePath, thumbPath, width: info.width };
+}
+
+/**
+ * Das hochgeladene PDF eines E-Bons (0.14.0) neben dem gerenderten Bild: `<jahr>/<monat>/<uuid>.pdf`.
+ * Unveraendert — es ist der Beleg, den der Laden geschickt hat.
+ */
+export async function storePdf(buf: Buffer, at: Date): Promise<string> {
+	const year = String(at.getUTCFullYear());
+	const month = String(at.getUTCMonth() + 1).padStart(2, '0');
+	await mkdir(join(baseDir(), year, month), { recursive: true });
+	const pfad = `${year}/${month}/${randomUUID()}.pdf`;
+	try {
+		await writeFile(join(baseDir(), pfad), buf);
+	} catch (err) {
+		await rm(join(baseDir(), pfad), { force: true }).catch(() => {});
+		throw err;
+	}
+	return pfad;
 }

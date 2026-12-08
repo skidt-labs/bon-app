@@ -4,6 +4,7 @@ import { receipts } from '$lib/server/db/schema';
 import { vorherigerMonat } from '$lib/server/zeit';
 import { sichtbareBons } from '$lib/server/zugriff/sichtbar';
 import type { Zugriffskontext } from '$lib/server/zugriff/kontext';
+import { beiUnsCents } from '$lib/server/zuordnung/zaehlen';
 
 /**
  * Die Zahlen der Startseite: was in einem Monat bestaetigt ist — und daneben, was noch
@@ -98,7 +99,8 @@ export async function monatszahlenLaden(
 		.select({
 			monat: sql<string>`to_char(coalesce(${receipts.purchasedAt}, ${receipts.createdAt}) at time zone 'Europe/Berlin', 'YYYY-MM')`,
 			status: sql<string>`${receipts.status}`,
-			totalGrossCents: receipts.totalGrossCents
+			// R2a: was bei uns zaehlt — abgegebene Zeilen zaehlen beim Ziel.
+			totalGrossCents: beiUnsCents
 		})
 		.from(receipts)
 		.where(sichtbareBons(k));

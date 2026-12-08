@@ -65,14 +65,27 @@ describe.skipIf(!RUN)('Lernen aus privaten Bons (live)', () => {
 
 	it('lernt NICHT aus einem privaten Bon', async () => {
 		const { haushaltId, bonId, kategorieId } = await aufbau('privat');
-		await lernenNachtragen(bonId, [{ rawText: `VERLOBUNGSRING ${TAG}`, categoryId: kategorieId }]);
+		await lernenNachtragen(bonId, [{ rawText: `VERLOBUNGSRING ${TAG}`, categoryId: kategorieId, art: 'korrektur' }]);
 		expect(await produkteImHaushalt(haushaltId)).toBe(0);
 	});
 
 	it('lernt aus einem geteilten Bon sehr wohl', async () => {
 		// Die Gegenprobe. Ohne sie bewiese der Test oben nur, dass gar nichts gelernt wird.
 		const { haushaltId, bonId, kategorieId } = await aufbau('geteilt');
-		await lernenNachtragen(bonId, [{ rawText: `BIO MILCH ${TAG}`, categoryId: kategorieId }]);
+		await lernenNachtragen(bonId, [{ rawText: `BIO MILCH ${TAG}`, categoryId: kategorieId, art: 'korrektur' }]);
 		expect(await produkteImHaushalt(haushaltId)).toBe(1);
+	});
+
+	it('reicht die Art weiter: korrektur überschreibt die Regel, bestaetigt nicht', async () => {
+		const { haushaltId, bonId, kategorieId } = await aufbau('geteilt');
+		const [, andere] = await db.select({ id: categories.id }).from(categories).limit(2);
+		const kategorie = async () =>
+			(await db.select({ k: products.defaultCategoryId }).from(products).where(eq(products.householdId, haushaltId))).map((p) => p.k);
+		const text = `HAFERDRINK ${TAG}`;
+		await lernenNachtragen(bonId, [{ rawText: text, categoryId: kategorieId, art: 'korrektur' }]);
+		await lernenNachtragen(bonId, [{ rawText: text, categoryId: andere.id, art: 'bestaetigt' }]);
+		expect(await kategorie()).toEqual([kategorieId]);
+		await lernenNachtragen(bonId, [{ rawText: text, categoryId: andere.id, art: 'korrektur' }]);
+		expect(await kategorie()).toEqual([andere.id]);
 	});
 });

@@ -31,6 +31,7 @@ import {
 import { sichtbareBons } from './sichtbar';
 import { bonLaden, listeLaden, filterAusQuery } from '$lib/server/bons/liste';
 import type { Zugriffskontext } from './kontext';
+import { zurueckgerollt, testHaushalt } from '$lib/server/db/testdaten';
 
 const RUN = process.env.RUN_DB_TESTS === '1';
 
@@ -137,6 +138,29 @@ describe.skipIf(!RUN)('Sichtbarkeit am Bon (live)', () => {
 			})
 		).rejects.toThrow('ROLLBACK_ABSICHT');
 	});
+
+	it('Bon-Scanner sieht nur eigene Bons, auch geteilte anderer nicht', () =>
+		zurueckgerollt(async (tx) => {
+			const { haushaltId, nutzerId: besitzer } = await testHaushalt(tx);
+			const [u] = await tx
+				.insert(users)
+				.values({ oidcSub: randomUUID(), email: `${randomUUID()}@example.invalid`, displayName: 'Erika' })
+				.returning({ id: users.id });
+			await tx.insert(householdMembers).values({ householdId: haushaltId, userId: u.id, rolle: 'bon_scanner' });
+			const bon = async (uploadedBy: string, sichtbarkeit: 'geteilt' | 'privat') =>
+				(
+					await tx
+						.insert(receipts)
+						.values({ householdId: haushaltId, uploadedBy, imagePath: 'test/erfunden.webp', thumbPath: 'test/erfunden-klein.webp', sichtbarkeit })
+						.returning({ id: receipts.id })
+				)[0].id;
+			const geteiltDesBesitzers = await bon(besitzer, 'geteilt');
+			const eigenerGeteilt = await bon(u.id, 'geteilt');
+			const k: Zugriffskontext = { haushaltId, nutzerId: u.id, rolle: 'bon_scanner' };
+			const ids = (await tx.select({ id: receipts.id }).from(receipts).where(sichtbareBons(k))).map((z) => z.id);
+			expect(ids).toEqual([eigenerGeteilt]);
+			expect(ids).not.toContain(geteiltDesBesitzers);
+		}));
 
 	it('laesst zwei PRIVATE Toepfe auf derselben Kategorie zu, zwei GETEILTE nicht', async () => {
 		/*

@@ -21,6 +21,8 @@ export type CsvZeile = {
 	totalPriceCents: number;
 	kategorie: string | null;
 	oberkategorie: string | null;
+	/** R2a: Haushalt, an den diese Zeile abgegeben ist — sonst null. */
+	abgegebenAn: string | null;
 };
 
 const KOPF = [
@@ -36,7 +38,8 @@ const KOPF = [
 	'Betrag in Cent',
 	'Kategorie',
 	'Oberkategorie',
-	'Bon'
+	'Bon',
+	'Abgegeben an'
 ];
 
 /** Ein Feld, bei Bedarf in Anfuehrungszeichen — sonst verrutscht die Zeile. */
@@ -90,7 +93,8 @@ export function alsCsv(zeilen: CsvZeile[], kopf: [string, string][] = []): strin
 			csvFeld(z.totalPriceCents),
 			csvText(z.kategorie),
 			csvText(z.oberkategorie),
-			csvFeld(z.bonId)
+			csvFeld(z.bonId),
+			csvText(z.abgegebenAn)
 		].join(';')
 	);
 	const vorspann = kopf.length === 0 ? [] : [...kopf.map(([k, v]) => `${csvText(k)};${csvText(v)}`), ''];

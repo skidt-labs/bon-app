@@ -187,3 +187,18 @@ describe.skipIf(AUS)('Papierkorb: Doppel und Einreihen (zurueckgerollt)', () => 
 		});
 	});
 });
+
+describe.skipIf(AUS)('Papierkorb: Bon-Scanner (0.16.0)', () => {
+	it('verwirft eigene ungepruefte Bons, bestaetigte auch mit Rueckfrage nicht', async () => {
+		await zurueckgerollt(async (tx) => {
+			const { haushaltId, nutzerId } = await testHaushalt(tx, { rolle: 'bon_scanner' });
+			const k: Zugriffskontext = { haushaltId, nutzerId, rolle: 'bon_scanner' };
+			const offen = await scheinBon(tx, k, { status: 'review' });
+			const bestaetigt = await scheinBon(tx, k, { status: 'confirmed' });
+			expect(await inPapierkorbLegen(tx as never, k, offen, false)).toEqual({ ok: true });
+			expect(await inPapierkorbLegen(tx as never, k, bestaetigt, true)).toMatchObject({ ok: false, status: 403 });
+			const [z] = await tx.select({ s: receipts.status }).from(receipts).where(eq(receipts.id, bestaetigt));
+			expect(z.s).toBe('confirmed');
+		});
+	});
+});

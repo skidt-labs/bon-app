@@ -254,3 +254,15 @@ describe.skipIf(AUS)('Doppel vergleichen: Vorschlaege', () => {
 		});
 	});
 });
+
+describe.skipIf(AUS)('R2a: Bon ohne Bild (Ziel-Bon) im Vergleich', () => {
+	it('vergleichLaden → 404, und als Vorschlag taucht er nicht auf', () =>
+		zurueckgerollt(async (tx) => {
+			const { haushaltId, nutzerId, k } = await testHaushalt(tx);
+			const mitBild = await bonAnlegen(tx, haushaltId, nutzerId);
+			const ohne = await bonAnlegen(tx, haushaltId, nutzerId, { imagePath: null, thumbPath: null, status: 'confirmed' });
+			expect(await vergleichLaden(tx as never, k, mitBild, ohne)).toMatchObject({ ok: false, status: 404 });
+			expect(await vergleichLaden(tx as never, k, ohne, mitBild)).toMatchObject({ ok: false, status: 404 });
+			expect((await vorschlaege(tx as never, k, mitBild)).map((v) => v.id)).not.toContain(ohne);
+		}));
+});

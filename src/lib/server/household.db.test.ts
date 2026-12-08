@@ -10,7 +10,7 @@
  * Nutzer und Mitgliedschaft in EINER Transaktion an. Zwei Dinge werden geprüft:
  *
  * 1. Zwei Erstanmeldungen VERSCHIEDENER Nutzer ergeben zwei getrennte Haushalte,
- *    Nutzer und Mitgliedschaften (beide rolle='verwalter') statt des einen
+ *    Nutzer und Mitgliedschaften (beide rolle='besitzer', Standard) statt des einen
  *    gemeinsamen 'default'-Haushalts von früher. Das sind zwei ECHTE, unabhängige
  *    Transaktionen — genau das ist gewollt ("zwei verschiedene Nutzer sollen jetzt
  *    ausdruecklich zwei Haushalte bekommen", Kommentar in household.ts). Ein
@@ -77,13 +77,14 @@ describe.skipIf(!RUN)('erstanmeldungAnlegen (live)', () => {
 			.select({
 				userId: householdMembers.userId,
 				householdId: householdMembers.householdId,
-				rolle: householdMembers.rolle
+				rolle: householdMembers.rolle,
+				standard: householdMembers.standard
 			})
 			.from(householdMembers)
 			.where(inArray(householdMembers.userId, [a.userId, b.userId]));
 
 		expect(mitgliedschaften).toHaveLength(2);
-		for (const m of mitgliedschaften) expect(m.rolle).toBe('verwalter');
+		for (const m of mitgliedschaften) expect([m.rolle, m.standard]).toEqual(['besitzer', true]);
 
 		// Der zweite Nutzer sieht den Haushalt des ersten nicht: seine EINZIGE
 		// Mitgliedschaft zeigt auf SEINEN Haushalt, nicht auf den der ersten Anmelderin.
@@ -149,7 +150,7 @@ describe.skipIf(!RUN)('erstanmeldungAnlegen (live)', () => {
  * verlangt eine Mitgliedschaft, der Callback legt aber keine neue an).
  */
 describe.skipIf(!RUN)('mitgliedschaftWiederherstellen (live)', () => {
-	it('gibt einem Nutzer ohne Mitgliedschaft einen eigenen Haushalt und macht ihn zum Verwalter', async () => {
+	it('gibt einem Nutzer ohne Mitgliedschaft einen eigenen Haushalt und macht ihn zum Besitzer', async () => {
 		// Der Ausgangszustand, den mitgliedEntfernen() hinterlaesst: der Nutzer existiert,
 		// hat aber keine Zeile mehr in household_members — users.household_id zeigt noch
 		// auf den alten (fremden) Haushalt.
@@ -171,10 +172,10 @@ describe.skipIf(!RUN)('mitgliedschaftWiederherstellen (live)', () => {
 		expect(neuerHaushaltId).not.toBe(alterHaushalt.householdId);
 
 		const [mitgliedschaft] = await db
-			.select({ householdId: householdMembers.householdId, rolle: householdMembers.rolle })
+			.select({ householdId: householdMembers.householdId, rolle: householdMembers.rolle, standard: householdMembers.standard })
 			.from(householdMembers)
 			.where(eq(householdMembers.userId, alterHaushalt.userId));
-		expect(mitgliedschaft).toEqual({ householdId: neuerHaushaltId, rolle: 'verwalter' });
+		expect(mitgliedschaft).toEqual({ householdId: neuerHaushaltId, rolle: 'besitzer', standard: true });
 
 	});
 
@@ -199,7 +200,7 @@ describe.skipIf(!RUN)('mitgliedschaftWiederherstellen (live)', () => {
 
 		const sitzungDanach = await createSession(nutzer.userId);
 		const sessionUser = await validateSession(sitzungDanach.id);
-		expect(sessionUser).toMatchObject({ id: nutzer.userId, householdId, rolle: 'verwalter' });
+		expect(sessionUser).toMatchObject({ id: nutzer.userId, householdId, rolle: 'besitzer' });
 	});
 });
 

@@ -9,6 +9,10 @@ import { originalKurz } from '$lib/server/bons/doppelt';
 import { darfBonVerwerfen } from '$lib/server/zugriff/kontext';
 import { vonReserveGelesen } from '$lib/bons/anzeige';
 import { wortschatzLaden } from '$lib/server/bons/wortschatz';
+import { zielBonGebunden, zielBonGesehen } from '$lib/server/zuordnung/eingang';
+import { herkunftLaden, zuordnungenJeId } from '$lib/server/zuordnung/eingangsliste';
+import { verbundeneHaushalte } from '$lib/server/zuordnung/verbindungen';
+import { darf } from '$lib/server/zugriff/faehigkeiten';
 import type { PageServerLoad } from './$types';
 
 export const load: PageServerLoad = async ({ params, locals }) => {
@@ -29,6 +33,17 @@ export const load: PageServerLoad = async ({ params, locals }) => {
 	// nur wahrer. Der Grund selbst bleibt als `duplicate_line_no` in
 	// `needs_review_reason` und steht im Hinweisstreifen über den Positionen.
 	const items = await bonPositionenLaden(db, receipt.id);
+	// R2a: ein Ziel-Bon ist angesehen (der Hinweis „neu von …“ faellt weg) — kein Anfassen.
+	// Gebunden (haengt noch am Absender): kein Verwerfen, sondern Ablehnen.
+	const gebunden = receipt.zuordnungId ? (await zielBonGesehen(k, receipt.id), await zielBonGebunden(db, receipt.zuordnungId)) : false;
+	const herkunft = await herkunftLaden(db, receipt.zuordnungId);
+	// R2a Absender: „für“-Auswahl nur mit Verbindung, mit `zuordnen` und nie an einem Ziel-Bon
+	// (keine Ketten). Je Zeile die Zuordnung, an der sie haengt (Hinweise, Sperren, Zuruecknehmen).
+	const darfZuordnen = darf(k, 'zuordnen') && !receipt.zuordnungId;
+	const [verbunden, zuordnungJe] = await Promise.all([
+		darfZuordnen ? verbundeneHaushalte(k.haushaltId) : Promise.resolve([]),
+		zuordnungenJeId(db, k, items.flatMap((i) => (i.zuordnungId ? [i.zuordnungId] : [])))
+	]);
 
 	// Die OCR-Zeilen des JUENGSTEN Laufs — der ist der, aus dem die Positionen stammen
 	// (saveResult loescht die alten Positionen und schreibt neue). null, wenn der Lauf
@@ -70,7 +85,9 @@ export const load: PageServerLoad = async ({ params, locals }) => {
 
 	return {
 		receipt,
-		items,
+		items: items.map((i) => ({ ...i, fuer: i.fuerHouseholdId, zuordnung: i.zuordnungId ? (zuordnungJe.get(i.zuordnungId) ?? null) : null })),
+		verbunden: verbunden.map((v) => ({ id: v.householdId, name: v.name })),
+		darfZuordnen,
 		// Wartet der Bon aufs Lesen, gehoeren die Zeilen des letzten Laufs womoeglich zu einem
 		// Bild, das es so nicht mehr gibt (Bild bearbeiten, bons/bild.ts) — dann keine Rahmen.
 		ocrZeilen: receipt.status === 'pending' || receipt.status === 'extracting' ? null : (lauf?.ocrZeilen ?? null),
@@ -83,7 +100,23 @@ export const load: PageServerLoad = async ({ params, locals }) => {
 		wortschatzGetippt: wortschatz.getippt,
 		// Cloud-Reserve: der Vermerk, wenn der juengste Lauf von der Reserve kam (Entwurf 2026-10-01).
 		vonReserve: vonReserveGelesen(receipt.status, lauf),
-		// Verwerfen darf, wer ihn hochgeladen hat, und der Verwalter (bons/papierkorb.ts).
-		darfVerwerfen: darfBonVerwerfen(k, receipt.uploadedBy)
+		// Verwerfen darf, wer ihn hochgeladen hat, und der Verwalter (bons/papierkorb.ts). Einen
+		// gebundenen Ziel-Bon verwirft niemand — dort steht „Ablehnen“ (Rueckfrage in der Ansicht).
+		darfVerwerfen: darfBonVerwerfen(k, receipt.uploadedBy) && !gebunden,
+		// 0.16.0: ueber privat entscheidet nur, wer den Bon hochgeladen hat (korrekturen.ts). Ein
+		// Ziel-Bon ist nie privat (R2a) — sein Hochlader ist die absendende Person.
+		istHochlader: receipt.uploadedBy === k.nutzerId && !receipt.zuordnungId,
+		// R2a: Ziel-Bon — Herkunft, offen (wartet auf Annahme), gebunden (Ablehnen moeglich).
+		ziel:
+			receipt.zuordnungId && herkunft
+				? {
+						zuordnungId: receipt.zuordnungId,
+						haushalt: herkunft.haushalt,
+						person: herkunft.person,
+						offen: receipt.status === 'eingang',
+						gebunden,
+						darfEntscheiden: darf(k, 'eingangEntscheiden')
+					}
+				: null
 	};
 };

@@ -1,7 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import { erzeugePaddleOcrAnbieter, alsProzent, PADDLE_ZEITLIMIT_MS } from './paddle';
+import { GRAD, gedrehterBon } from '$lib/bons/neigung.testhilfe';
+import type { Ecken } from '$lib/bons/neigung';
 
-type Erkennung = { text: string; confidence: number; box: [number, number, number, number] };
+type Erkennung = { text: string; confidence: number; box: [number, number, number, number]; ecken?: Ecken };
 
 function dienstGibt(
 	erkennungen: Erkennung[],
@@ -30,13 +32,45 @@ describe('paddleOcrAnbieter', () => {
 		expect(erzeugePaddleOcrAnbieter().name).toBe('paddleocr');
 	});
 
-	it('setzt den Text aus den Erkennungen zusammen — eine Erkennung, eine Zeile', async () => {
-		const anbieter = erzeugePaddleOcrAnbieter({ fetchImpl: dienstGibt(ZWEI) });
+	// 0.15.0 (Entwurf 2026-12-03-neigung): mit Ecken geht der Text Bon-Zeile fuer Bon-Zeile
+	// hinaus, Kaesten einer Reihe mit zwei Leerzeichen — vorher Kasten fuer Kasten untereinander.
+	it('setzt den Text mit Ecken Reihe fuer Reihe zusammen — Name und Preis auf einer Zeile', async () => {
+		const mitEcken = ZWEI.map((e) => ({
+			...e,
+			ecken: [[e.box[0], e.box[1]], [e.box[0] + e.box[2], e.box[1]], [e.box[0] + e.box[2], e.box[1] + e.box[3]], [e.box[0], e.box[1] + e.box[3]]] as Ecken
+		}));
+		const anbieter = erzeugePaddleOcrAnbieter({ fetchImpl: dienstGibt(mitEcken) });
 
 		const ergebnis = await anbieter.lies(Buffer.from('bild'));
 
 		if (ergebnis.status !== 'gelesen') throw new Error('unerwartet: ' + ergebnis.status);
-		expect(ergebnis.text).toBe('Bioland Broccoli\n2,29 A');
+		expect(ergebnis.text).toBe('Bioland Broccoli  2,29 A');
+	});
+
+	it('rechnet einen schiefen Bon mit Ecken gerade: jede Bon-Zeile eine Textzeile', async () => {
+		const bon = gedrehterBon(3 * GRAD).map((k) => ({ text: k.text, confidence: 0.9, box: k.box!, ecken: k.ecken! }));
+		const anbieter = erzeugePaddleOcrAnbieter({ fetchImpl: dienstGibt(bon) });
+
+		const ergebnis = await anbieter.lies(Buffer.from('bild'), { mitBoxen: true });
+
+		if (ergebnis.status !== 'gelesen') throw new Error('unerwartet');
+		expect(ergebnis.text.split('\n')).toEqual(['BUTTER  1,09', 'MILCH 1,5%  2,09', 'BROT  3,09', 'KAESE  4,09', 'EIER  5,09', 'APFEL  6,09']);
+		expect(ergebnis.zeilen?.[1].ecken).toEqual(bon[1].ecken);
+		// Reihenfolge der Zeilen bleibt die des Dienstes — `ocrZeile` der Positionen zeigt darauf.
+		expect(ergebnis.zeilen?.map((z) => z.text)).toEqual(bon.map((e) => e.text));
+	});
+
+	// Abschlusspruefung 04.12.2026: Reihentext OHNE Ecken ist nie gemessen worden — ein alter
+	// OCR-Dienst (noch ohne Ecken) bekommt deshalb den alten Text, Kasten fuer Kasten.
+	it('ohne Ecken (alter Dienst) Kasten fuer Kasten wie bisher, ohne Feld ecken', async () => {
+		const bon = gedrehterBon(0).map((k) => ({ text: k.text, confidence: 0.9, box: k.box! }));
+		const anbieter = erzeugePaddleOcrAnbieter({ fetchImpl: dienstGibt(bon) });
+
+		const ergebnis = await anbieter.lies(Buffer.from('bild'), { mitBoxen: true });
+
+		if (ergebnis.status !== 'gelesen') throw new Error('unerwartet');
+		expect(ergebnis.text).toBe(bon.map((e) => e.text).join('\n'));
+		expect(ergebnis.zeilen?.some((z) => 'ecken' in z)).toBe(false);
 	});
 
 	// Der wichtigste Test dieser Datei. PaddleOCR meldet 0..1, Tesseract 0..100 — beide
@@ -103,9 +137,9 @@ describe('paddleOcrAnbieter', () => {
 	it('laesst leere Erkennungen weg, statt Leerzeilen zu erzeugen', async () => {
 		const anbieter = erzeugePaddleOcrAnbieter({
 			fetchImpl: dienstGibt([
-				{ text: 'Milch', confidence: 0.9, box: [0, 0, 1, 1] },
-				{ text: '   ', confidence: 0.3, box: [0, 0, 1, 1] },
-				{ text: '1,09', confidence: 0.9, box: [0, 0, 1, 1] }
+				{ text: 'Milch', confidence: 0.9, box: [0, 0, 50, 20] },
+				{ text: '   ', confidence: 0.3, box: [0, 30, 50, 20] },
+				{ text: '1,09', confidence: 0.9, box: [0, 60, 50, 20] }
 			])
 		});
 

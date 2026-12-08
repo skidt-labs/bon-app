@@ -35,14 +35,20 @@ const KARTENWOERTER = [
 ];
 
 /** Woerter, die eine Zeile mit Betrag als Summen-, Zahlungs- oder Steuerzeile ausweisen. */
-const ZAHLWOERTER = ['summe', 'betrag', 'total', 'gesamt', 'zu zahlen', 'mwst', 'netto', 'brutto', 'trinkgeld', 'gegeben', 'ust', 'steuer'];
+const ZAHLWOERTER = ['summe', 'betrag', 'total', 'gesamt', 'zu zahlen', 'mwst', 'netto', 'brutto', 'trinkgeld', 'gegeben', 'steuer'];
+/**
+ * „USt“ nur als eigenes Wort: als Teilwort steckt es in Artikeln („Krustenbrot“,
+ * „Haehnchenbrust“). Seit 0.15.0 kommt der PaddleOCR-Text Reihe fuer Reihe, eine solche
+ * Artikelzeile traegt dann ihren Preis — und galt so als Steuerzeile (Abschlusspruefung 04.12.2026).
+ */
+const UST = /(^|[^a-zäöüß])ust($|[^a-zäöüß])/;
 
 /** Traegt eine Zeile einen Betrag, aber kein Zahl- oder Kartenwort, ist sie eine Artikelzeile. */
 function hatArtikelzeile(text: string): boolean {
 	return text.split('\n').some((zeile) => {
 		if (betraegeInCent(zeile).length === 0) return false;
 		const klein = zeile.toLowerCase();
-		return !ZAHLWOERTER.some((w) => klein.includes(w)) && !KARTENWOERTER.some((w) => klein.includes(w));
+		return !ZAHLWOERTER.some((w) => klein.includes(w)) && !UST.test(klein) && !KARTENWOERTER.some((w) => klein.includes(w));
 	});
 }
 

@@ -20,7 +20,7 @@ describe.skipIf(AUS)('Testdaten-Hilfen gegen bon_test', () => {
 			const mitglied = await testHaushalt(tx, { rolle: 'mitglied' });
 			angelegt.push(verwalter, mitglied);
 			expect(verwalter.haushaltId).not.toBe(mitglied.haushaltId);
-			expect(verwalter.k).toEqual({ haushaltId: verwalter.haushaltId, nutzerId: verwalter.nutzerId, rolle: 'verwalter' });
+			expect(verwalter.k).toEqual({ haushaltId: verwalter.haushaltId, nutzerId: verwalter.nutzerId, rolle: 'besitzer' });
 			const [m] = await tx.select().from(householdMembers).where(eq(householdMembers.userId, mitglied.nutzerId));
 			expect(m).toMatchObject({ householdId: mitglied.haushaltId, rolle: 'mitglied' });
 		});

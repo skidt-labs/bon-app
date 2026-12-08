@@ -1,3 +1,4 @@
+import { darf } from '$lib/server/zugriff/faehigkeiten';
 import { redirect } from '@sveltejs/kit';
 import { db } from '$lib/server/db';
 import { budgetsSeiteLaden } from '$lib/server/budgets/verwaltung';
@@ -27,6 +28,6 @@ export const load: PageServerLoad = async ({ url, locals }) => {
 		// Die Oberflaeche braucht die Rolle, um zu erklaeren statt nur auszugrauen.
 		// Die Entscheidung faellt trotzdem am Server — hier geht es nur darum, was
 		// dem Menschen gezeigt wird.
-		istVerwalter: locals.zugriff!.rolle === 'verwalter'
+		istVerwalter: darf(locals.zugriff!, 'geteiltesVerwalten')
 	};
 };

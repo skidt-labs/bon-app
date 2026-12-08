@@ -22,17 +22,24 @@ vi.mock('$lib/server/db', () => {
 	const kette = {
 		from: () => kette,
 		leftJoin: () => kette,
+		innerJoin: () => kette,
 		where: () => kette,
+		orderBy: () => kette,
 		groupBy: () => Promise.resolve([]),
-		then: (res: (v: unknown[]) => unknown) => Promise.resolve([]).then(res)
+		// Eine Nullzaehlung: count()-Abfragen lesen `[0].n`, Listen sehen eine harmlose Zeile.
+		then: (res: (v: unknown[]) => unknown) => Promise.resolve([{ n: 0 }]).then(res)
 	};
 	return { db: { select: () => kette } };
 });
 
 import { load } from './+page.server';
 
-function ereignis(user: { id: string; householdId: string } | null, extra: Record<string, unknown> = {}) {
-	const zugriff = user ? { haushaltId: user.householdId, nutzerId: user.id, rolle: 'mitglied' as const } : null;
+function ereignis(
+	user: { id: string; householdId: string } | null,
+	extra: Record<string, unknown> = {},
+	rolle: 'besitzer' | 'verwalter' | 'mitglied' | 'bon_scanner' = 'mitglied'
+) {
+	const zugriff = user ? { haushaltId: user.householdId, nutzerId: user.id, rolle } : null;
 	return { locals: { user, zugriff }, params: { id: 'FREMDER-HAUSHALT' }, ...extra } as never;
 }
 
@@ -56,5 +63,25 @@ describe('Mitglieder-Ansicht', () => {
 		expect(mocks.gefiltert).toContain('MEIN-HAUSHALT');
 		// Der Parameter aus der URL darf NIRGENDS in einen Filter geraten.
 		expect(mocks.gefiltert).not.toContain('FREMDER-HAUSHALT');
+	});
+});
+
+describe('Rollen auf der Haushaltsseite', () => {
+	const ich = { id: 'u1', householdId: 'MEIN-HAUSHALT' };
+
+	it('Verwalter darf nur Mitglied und Bon-Scanner vergeben', async () => {
+		const d = (await load(ereignis(ich, {}, 'verwalter'))) as { vergebbar: string[] };
+		expect(d.vergebbar).toEqual(['mitglied', 'bon_scanner']);
+	});
+
+	it('Mitglied darf nichts vergeben', async () => {
+		const d = (await load(ereignis(ich, {}, 'mitglied'))) as { vergebbar: string[] };
+		expect(d.vergebbar).toEqual([]);
+	});
+
+	it('Bon-Scanner bekommt keine Mitgliederliste', async () => {
+		const d = (await load(ereignis(ich, {}, 'bon_scanner'))) as { members: unknown[]; nurHaushalte: boolean };
+		expect(d.members).toEqual([]);
+		expect(d.nurHaushalte).toBe(true);
 	});
 });

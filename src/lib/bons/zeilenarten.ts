@@ -65,3 +65,20 @@ export function vorzeichenAngleichen<T extends { lineType: LineType; totalPriceC
 		unitPriceCents: z.unitPriceCents === null ? null : mitVorzeichen(z.lineType, z.unitPriceCents)
 	}));
 }
+
+/**
+ * R2a (Entwurf 2026-12-07-haushalte-r2a, „Zuordnen“): Zeilenarten, die mit ihrer Artikelzeile
+ * an einen anderen Haushalt WANDERN, wenn sie sich per `applies_to_line` auf sie beziehen.
+ * `info` wandert nie; zuordnen laesst sich nur `article`.
+ */
+export const MITWANDERND: readonly LineType[] = ['deposit', 'deposit_return', 'discount', 'loyalty'];
+
+/** Die Zeilennummern, die mit dieser Artikelzeile wandern — fuer Server (Abschicken) und Pruefansicht. */
+export function mitwandernd(
+	zeilen: readonly { lineNo: number; lineType: string; appliesToLine: number | null }[],
+	artikelLineNo: number
+): number[] {
+	return zeilen
+		.filter((z) => z.appliesToLine === artikelLineNo && (MITWANDERND as readonly string[]).includes(z.lineType))
+		.map((z) => z.lineNo);
+}

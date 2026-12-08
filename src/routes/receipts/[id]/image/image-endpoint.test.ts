@@ -98,6 +98,13 @@ describe('GET /receipts/[id]/image', () => {
 		expect(Array.from(bytes)).toEqual([1, 2, 3, 4]);
 	});
 
+	it('R2a: Bon ohne Bild (Ziel-Bon) → 404 fuer Bild und Vorschau, keine Datei gelesen', async () => {
+		mocks.selectResult = [{ imagePath: null, thumbPath: null }];
+		await expect(GET(fakeEvent())).rejects.toMatchObject({ status: 404 });
+		await expect(GET(fakeEvent(undefined, 'http://bon.local/receipts/r1/image?vorschau'))).rejects.toMatchObject({ status: 404 });
+		expect(mocks.readFile).not.toHaveBeenCalled();
+	});
+
 	it('liefert mit ?vorschau das kleine Vorschaubild statt des Originals', async () => {
 		mocks.selectResult = [{ imagePath: '2026/09/x.webp', thumbPath: '2026/09/x.thumb.webp' }];
 		mocks.readFile.mockResolvedValue(Buffer.from([9]));

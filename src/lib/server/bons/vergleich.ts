@@ -5,7 +5,7 @@
  * Gelesen wird nur, was `sichtbareBons` zeigt; verwerfen darf, wer den Bon hochgeladen hat, oder
  * der Verwalter — dieselbe Regel wie beim Verwerfen.
  */
-import { and, count, desc, eq, ilike, ne, sql } from 'drizzle-orm';
+import { and, count, desc, eq, ilike, isNotNull, ne, sql } from 'drizzle-orm';
 import type { db as Db } from '$lib/server/db';
 import { receipts, receiptItems, users } from '$lib/server/db/schema';
 import { bonLaden, type ReceiptStatus } from '$lib/server/bons/liste';
@@ -61,25 +61,35 @@ export function pruefePaar(a: Pick<Bon, 'id' | 'status'>, b: Pick<Bon, 'id' | 's
 	return null;
 }
 
+/** R2a: ein Ziel-Bon hat kein Foto (`image_path` null). Vergleichen und Bildarbeit brauchen eins. */
+export function hatBild<T extends { imagePath: string | null; thumbPath: string | null }>(
+	b: T
+): b is T & { imagePath: string; thumbPath: string } {
+	return b.imagePath !== null && b.thumbPath !== null;
+}
+
+type BonMitBild = Bon & { imagePath: string; thumbPath: string };
+
 export async function vergleichLaden(
 	d: Verbindung,
 	k: Zugriffskontext,
 	aId: string,
 	bId: string
-): Promise<{ ok: true; a: Bon; b: Bon } | VergleichFehler> {
+): Promise<{ ok: true; a: BonMitBild; b: BonMitBild } | VergleichFehler> {
 	const [a, b] = await Promise.all([bonLaden(d, k, aId), bonLaden(d, k, bId)]);
-	if (!a || !b) return NICHT_GEFUNDEN;
+	// Ohne Bild gibt es nichts gegenueberzustellen: 404 wie ein fehlender Bon, nie 500.
+	if (!a || !b || !hatBild(a) || !hatBild(b)) return NICHT_GEFUNDEN;
 	return { ok: true, a, b };
 }
 
 /** Was die Gegenueberstellung je Bon zeigt (Seite `/receipts/[id]/vergleich/[anderer]`). */
 export type VergleichBon = Pick<
-	Bon,
+	BonMitBild,
 	'id' | 'status' | 'merchantNameRaw' | 'purchasedAt' | 'totalGrossCents' | 'thumbPath' | 'imagePath' | 'createdAt'
 > & { anzahlPositionen: number; hochgeladenVon: string | null; darfVerwerfen: boolean };
 
 /** Ergaenzt einen schon sichtbar geladenen Bon um Zahl der Positionen, Anzeigename und Recht. */
-export async function vergleichBon(d: Verbindung, k: Zugriffskontext, bon: Bon): Promise<VergleichBon> {
+export async function vergleichBon(d: Verbindung, k: Zugriffskontext, bon: BonMitBild): Promise<VergleichBon> {
 	const [[pos], [wer]] = await Promise.all([
 		d.select({ n: count() }).from(receiptItems).where(eq(receiptItems.receiptId, bon.id)),
 		d.select({ name: users.displayName }).from(users).where(eq(users.id, bon.uploadedBy))
@@ -191,11 +201,13 @@ export async function vorschlaege(d: Verbindung, k: Zugriffskontext, bonId: stri
 			purchasedAt: receipts.purchasedAt,
 			totalGrossCents: receipts.totalGrossCents,
 			status: receipts.status,
-			thumbPath: receipts.thumbPath,
+			// Per isNotNull unten nie null.
+			thumbPath: sql<string>`${receipts.thumbPath}`,
 			createdAt: receipts.createdAt
 		})
 		.from(receipts)
-		.where(and(sichtbareBons(k), ne(receipts.status, 'verworfen'), ne(receipts.id, x.id), filter))
+		// R2a: Ziel-Bons ohne Bild sind keine Vergleichskandidaten.
+		.where(and(sichtbareBons(k), ne(receipts.status, 'verworfen'), ne(receipts.id, x.id), isNotNull(receipts.thumbPath), filter))
 		.orderBy(...ordnung)
 		.limit(HOECHSTENS);
 }

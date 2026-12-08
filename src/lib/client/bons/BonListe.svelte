@@ -7,12 +7,26 @@
 	import { dochEinBonAnfrage, nachDochEinBon } from './keinBon';
 	import { papierkorbAktion, korbAnfrage, nachKorb, type KorbAktion, type Nachfrage } from './papierkorb';
 	import { restTage, restTageText } from '$lib/bons/papierkorb';
+	import { eingangsHerkunft } from '$lib/bons/eingang';
+	import { abgegebenText } from '$lib/client/pruefen/zuordnung';
 	import { mitWartezustand } from '$lib/client/warten';
 	import Aufklapper from '$lib/client/berichte/Aufklapper.svelte';
 	import { MenueRunden } from '$lib/client/berichte/menue';
 	import type { BonZeile } from '$lib/server/bons/liste';
 
-	let { bons, leerText }: { bons: BonZeile[]; leerText: string } = $props();
+	let {
+		bons,
+		leerText,
+		nurAnsehen = false
+	}: {
+		bons: BonZeile[];
+		leerText: string;
+		/** 0.16.0 Bon-Scanner: Zeilen oeffnen das Foto, keine Pruef- und Lese-Knoepfe. */
+		nurAnsehen?: boolean;
+	} = $props();
+	const ziel = (b: BonZeile) => (nurAnsehen ? `/receipts/${b.id}/image` : `/receipts/${b.id}`);
+	/** R2a: ein Ziel-Bon nennt statt der Quelle (Handy, Bot …) seine Herkunft. */
+	const herkunft = (b: BonZeile) => (b.von ? eingangsHerkunft({ vonHaushalt: b.von.haushalt, vonPerson: b.von.person }) : quelleText(b.source));
 
 	// Eigene Kopie, damit "Erneut lesen" den Status sofort zeigen kann, ohne die Seite
 	// neu zu laden. Wechselt `bons` von aussen (neuer Filter), wird die Kopie ersetzt.
@@ -133,8 +147,8 @@
 							{#if b.status === 'failed' || b.status === 'verworfen'}
 								<!-- Ohne Bild waere ein fehlgeschlagener Bon nicht zu erkennen: kein Haendler,
 								     keine Summe, nur ein Fehlergrund (27.09.2026). -->
-								<a href="/receipts/{b.id}" class="flex items-center gap-2.5" aria-label="Bon ansehen und von Hand eintragen">
-									<img src="/receipts/{b.id}/image?vorschau&v={b.bildVersion}" alt="" loading="lazy" class="h-12 w-9 shrink-0 rounded-md bg-chip object-cover object-top" />
+								<a href={ziel(b)} class="flex items-center gap-2.5" aria-label="Bon ansehen und von Hand eintragen">
+									{#if b.bildVersion}<img src="/receipts/{b.id}/image?vorschau&v={b.bildVersion}" alt="" loading="lazy" class="h-12 w-9 shrink-0 rounded-md bg-chip object-cover object-top" />{/if}
 									<span>{b.merchant ?? 'Unbekannter Händler'}</span>
 								</a>
 							{:else}
@@ -143,6 +157,7 @@
 						</td>
 						<td class="px-3 py-2.5 text-right tabular-nums" class:text-leise={b.totalGrossCents === null}>
 							{b.totalGrossCents !== null ? formatCents(b.totalGrossCents) : '—'}
+							{#if b.abgegeben.length}<span class="block text-[11.5px] font-semibold text-gedaempft">{abgegebenText(b.abgegeben)}</span>{/if}
 						</td>
 						<td class="px-3 py-2.5 text-right tabular-nums" class:text-leise={b.positionen === 0}>{b.positionen || '—'}</td>
 						<td class="px-3 py-2.5 whitespace-nowrap">
@@ -153,17 +168,17 @@
 								class:bg-rot-flaeche={b.status === 'failed'}
 								class:text-rot-dunkel={b.status === 'failed'}
 								class:bg-chip={b.status !== 'review' && b.status !== 'failed'}
-								class:text-gedaempft={b.status !== 'review' && b.status !== 'failed'}>{statusText(b.status)}</span
+								class:text-gedaempft={b.status !== 'review' && b.status !== 'failed'}>{b.autoBestaetigt ? 'automatisch bestätigt' : statusText(b.status)}</span
 							>
 						</td>
 						<td class="px-3 py-2.5 text-leise" class:text-tuerkis-dunkel={b.status === 'review' && !problemText(b)}>
 							{problemText(b) || (b.status === 'review' ? 'keine' : '')}
 							{#if meldungen[b.id]}<span class="block text-rot-dunkel">{meldungen[b.id]}</span>{/if}
 						</td>
-						<td class="px-3 py-2.5 text-leise">{quelleText(b.source)}</td>
+						<td class="px-3 py-2.5 text-leise">{herkunft(b)}</td>
 						<td class="px-3 py-2.5 text-right whitespace-nowrap">
 							{#if b.status === 'failed'}
-								{@const knopf = leseKnopf(b.status, keinBonCode(b.problems))}
+								{@const knopf = nurAnsehen ? null : leseKnopf(b.status, keinBonCode(b.problems))}
 								{#if knopf === 'erneut'}
 									<button type="button" class="mr-3 font-bold text-tuerkis-dunkel" disabled={laufend[b.id]} onclick={() => nochmal(b)}>
 										{laufend[b.id] ? 'Wird eingereiht …' : 'Erneut lesen'}
@@ -173,8 +188,8 @@
 										{laufend[b.id] ? 'Wird eingereiht …' : 'Doch ein Bon, lesen'}
 									</button>
 								{/if}
-								<a href="/receipts/{b.id}" class="font-bold text-tuerkis-dunkel">Eintragen ›</a>
-							{:else if b.status === 'review' || b.status === 'confirmed' || b.status === 'verworfen' || b.status === 'doppelt'}
+								{#if !nurAnsehen}<a href="/receipts/{b.id}" class="font-bold text-tuerkis-dunkel">Eintragen ›</a>{/if}
+							{:else if !nurAnsehen && (b.status === 'review' || b.status === 'confirmed' || b.status === 'verworfen' || b.status === 'doppelt' || b.status === 'eingang')}
 								<a href="/receipts/{b.id}" class="font-bold text-tuerkis-dunkel">{b.status === 'review' ? 'Prüfen ›' : 'Ansehen ›'}</a>
 							{/if}
 							<!-- Direkt in der Zeile statt als Menue: die Tabelle rollt waagerecht
@@ -212,8 +227,8 @@
 					class:shadow-[inset_4px_0_0_var(--color-rot)]={b.status === 'failed'}
 				>
 					<a
-						href={b.status === 'review' || b.status === 'confirmed' || b.status === 'failed' || b.status === 'verworfen'
-							? `/receipts/${b.id}`
+						href={b.status === 'review' || b.status === 'confirmed' || b.status === 'failed' || b.status === 'verworfen' || b.status === 'eingang'
+							? ziel(b)
 							: undefined}
 						class="flex gap-3"
 						class:opacity-85={b.status === 'extracting' || b.status === 'pending'}
@@ -222,7 +237,7 @@
 						<!-- Die Deckkraft liegt HIER, nicht auf der Karte: auf der Karte erzeugte sie einen
 						     eigenen Stapelkontext, und das Menue-Blatt darin (fixed, z-50) lag unter der
 						     unteren Leiste und den folgenden Karten und war selbst durchscheinend. -->
-						{#if b.status === 'failed' || b.status === 'verworfen'}
+						{#if (b.status === 'failed' || b.status === 'verworfen') && b.bildVersion}
 							<img src="/receipts/{b.id}/image?vorschau&v={b.bildVersion}" alt="" loading="lazy" class="h-16 w-12 shrink-0 rounded-md bg-chip object-cover object-top" />
 						{/if}
 						<div class="min-w-0 flex-1">
@@ -233,8 +248,9 @@
 								</span>
 							</div>
 							<p class="mt-0.5 text-sm text-gedaempft">
-								{formatWann(b.purchasedAt ?? b.createdAt)} · {b.positionen ? `${b.positionen} Positionen · ` : ''}{quelleText(b.source)} · {statusText(b.status)}
+								{formatWann(b.purchasedAt ?? b.createdAt)} · {b.positionen ? `${b.positionen} Positionen · ` : ''}{herkunft(b)} · {b.autoBestaetigt ? 'automatisch bestätigt' : statusText(b.status)}
 							</p>
+							{#if b.abgegeben.length}<p class="mt-0.5 text-sm font-semibold text-gedaempft">{abgegebenText(b.abgegeben)}</p>{/if}
 							{#if problemText(b)}
 								<p class="mt-1.5 text-sm" class:text-bernstein={b.status !== 'failed'} class:text-rot-dunkel={b.status === 'failed'}>{problemText(b)}</p>
 							{/if}
@@ -283,7 +299,7 @@
 						</div>
 					{/if}
 					{#if b.status === 'failed'}
-						{@const knopf = leseKnopf(b.status, keinBonCode(b.problems))}
+						{@const knopf = nurAnsehen ? null : leseKnopf(b.status, keinBonCode(b.problems))}
 						<div class="mt-2.5 flex flex-wrap items-center gap-3">
 							{#if knopf !== null}
 								<button
@@ -294,7 +310,7 @@
 									>{laufend[b.id] ? 'Wird eingereiht …' : knopf === 'erneut' ? 'Erneut lesen' : 'Doch ein Bon, lesen'}</button
 								>
 							{/if}
-							<a href="/receipts/{b.id}" class="text-[13px] font-bold text-tuerkis-dunkel">Von Hand eintragen ›</a>
+							{#if !nurAnsehen}<a href="/receipts/{b.id}" class="text-[13px] font-bold text-tuerkis-dunkel">Von Hand eintragen ›</a>{/if}
 							{#if b.darfVerwerfen && keinBonCode(b.problems)}
 								<!-- Sieht nicht wie ein Kassenbon aus: Verwerfen gleich hier, nicht erst im Menue. -->
 								<button type="button" class="text-[13px] font-bold text-rot-dunkel" disabled={laufend[b.id]} onclick={() => korb(b, 'verwerfen')}>Verwerfen</button>

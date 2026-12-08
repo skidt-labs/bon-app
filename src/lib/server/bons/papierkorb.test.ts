@@ -27,7 +27,15 @@ import {
 } from './papierkorb';
 import { loescheBilder } from '$lib/server/storage/images';
 
+/** R2a: Lesen ueber Ketten (select().from().innerJoin().where().limit() …) liefert hier nichts. */
+const leer = (): unknown =>
+	new Proxy(() => {}, {
+		get: (_z, p) => (p === 'then' ? (ja: (v: unknown) => unknown) => Promise.resolve([]).then(ja) : leer),
+		apply: () => leer()
+	});
 const fakeDb = {
+	select: leer,
+	transaction: async (f: (tx: unknown) => unknown) => f(fakeDb),
 	update: () => ({
 		set: (set: unknown) => ({
 			where: () => {

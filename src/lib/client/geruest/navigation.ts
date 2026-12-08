@@ -36,7 +36,7 @@ export const SEITEN: readonly { id: SeitenId; weg: string; titel: string; symbol
  * nach /scan ins Zuschneiden fuehren. Am Rechner bleibt „Scannen" (Symbolleiste).
  * Die Kamera bleibt das auffaelligste Element (Entscheidung des Betreibers, 17.09.2026).
  */
-export type LeistenPlatz = 'start' | 'posteingang' | 'kamera' | 'datei' | 'berichte';
+export type LeistenPlatz = 'start' | 'posteingang' | 'kamera' | 'datei' | 'berichte' | 'bons';
 export const HANDY_ZIELE: readonly LeistenPlatz[] = [
 	'start',
 	'posteingang',
@@ -44,6 +44,21 @@ export const HANDY_ZIELE: readonly LeistenPlatz[] = [
 	'datei',
 	'berichte'
 ];
+
+/**
+ * 0.16.0: Der Bon-Scanner laedt nur hoch und sieht seine eigenen Bons — die Navigation
+ * zeigt ihm nichts, wofuer der Waechter (zugriff/scanner.ts) ihm 403 gaebe.
+ */
+export function seitenFuer(rolle: string | null | undefined): typeof SEITEN {
+	if (rolle !== 'bon_scanner') return SEITEN;
+	return SEITEN.filter((s) => s.id === 'scannen' || s.id === 'bons').map((s) =>
+		s.id === 'bons' ? { ...s, titel: 'Meine Bons' } : s
+	);
+}
+
+export function handyZieleFuer(rolle: string | null | undefined): readonly LeistenPlatz[] {
+	return rolle === 'bon_scanner' ? ['kamera', 'datei', 'bons'] : HANDY_ZIELE;
+}
 
 const BON_ID = /^\/receipts\/[0-9a-f-]{8,}/i;
 

@@ -14,6 +14,22 @@ export function sumItemsCents(receipt: ExtractedReceipt): number {
     .reduce((acc, i) => acc + i.totalPriceCents, 0);
 }
 
+/**
+ * Ergibt der MwSt-Block die Endsumme? Zwei Lesefehler des Modells zählen nicht (Erkennung
+ * optimieren, 08.12.2026, gemessen am Prüfsatz): die Summenzeile des Blocks als eigener
+ * 0-%-Satz gelesen, und dieselbe Bruttozeile zweimal (einmal je Satz). Weggelassen wird nur
+ * das — nie ein echter zweiter Steuersatz: trifft nur EINE echte Zeile die Endsumme, fehlt
+ * womöglich die Hälfte des Bons, und genau das soll diese Prüfung melden.
+ */
+function mwstTrifftEndsumme(vat: ExtractedReceipt['vatSummary'], endsumme: number): boolean {
+  // `?? 0`, weil unbekannte Beträge als null durchkommen — siehe vat_incomplete.
+  const summe = (zeilen: typeof vat) => zeilen.reduce((acc, v) => acc + (v.grossCents ?? 0), 0);
+  const trifft = (zeilen: typeof vat) => Math.abs(summe(zeilen) - endsumme) <= TOLERANCE_CENTS;
+  const ohneNull = vat.filter((v) => v.rate !== 0);
+  const einmal = (zeilen: typeof vat) => zeilen.filter((v, i) => zeilen.findIndex((w) => w.grossCents === v.grossCents) === i);
+  return trifft(vat) || trifft(ohneNull) || trifft(einmal(vat)) || trifft(einmal(ohneNull));
+}
+
 export function checkPlausibility(receipt: ExtractedReceipt, now: Date = new Date()): string[] {
   const problems: string[] = [];
 
@@ -62,9 +78,7 @@ export function checkPlausibility(receipt: ExtractedReceipt, now: Date = new Dat
     if (Math.abs(sumItemsCents(receipt) - receipt.totalGrossCents) > TOLERANCE_CENTS) {
       problems.push('sum_mismatch');
     }
-    // `?? 0`, weil unbekannte Beträge als null durchkommen — siehe vat_incomplete.
-    const vatGross = receipt.vatSummary.reduce((acc, v) => acc + (v.grossCents ?? 0), 0);
-    if (receipt.vatSummary.length > 0 && Math.abs(vatGross - receipt.totalGrossCents) > TOLERANCE_CENTS) {
+    if (receipt.vatSummary.length > 0 && !mwstTrifftEndsumme(receipt.vatSummary, receipt.totalGrossCents)) {
       problems.push('vat_mismatch');
     }
   }

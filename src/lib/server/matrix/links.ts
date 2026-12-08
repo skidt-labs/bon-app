@@ -1,6 +1,7 @@
-import { and, eq } from 'drizzle-orm';
+import { and, asc, eq } from 'drizzle-orm';
 import { db } from '../db';
-import { matrixLinks, users, householdMembers } from '../db/schema';
+import { matrixLinks, users, householdMembers, households } from '../db/schema';
+import type { Rolle } from '../haushalt/mitglieder';
 
 /**
  * Die Zuordnung hängt am ABSENDER, nicht am Raum. Ein Direktchat kann später weitere
@@ -21,20 +22,43 @@ import { matrixLinks, users, householdMembers } from '../db/schema';
  * ob die Matrix-Verknüpfung selbst noch existiert. `users.household_id` fällt in
  * Aufgabe 7 ohnehin weg; das hier nimmt das für diesen Pfad vorweg.
  */
-export async function nutzerZuMatrixId(
-	matrixUserId: string
-): Promise<{ userId: string; householdId: string; displayName: string } | null> {
-	const [zeile] = await db
+export type MatrixNutzer = {
+	userId: string;
+	displayName: string;
+	/** 0.16.0: ALLE Mitgliedschaften, aelteste zuerst — das Ziel waehlt die Bildunterschrift. */
+	haushalte: { householdId: string; name: string; stichwort: string | null; rolle: Rolle; standard: boolean }[];
+};
+
+export async function nutzerZuMatrixId(matrixUserId: string): Promise<MatrixNutzer | null> {
+	const zeilen = await db
 		.select({
 			userId: users.id,
+			displayName: users.displayName,
 			householdId: householdMembers.householdId,
-			displayName: users.displayName
+			name: households.name,
+			stichwort: households.stichwort,
+			rolle: householdMembers.rolle,
+			standard: householdMembers.standard
 		})
 		.from(matrixLinks)
 		.innerJoin(users, eq(users.id, matrixLinks.userId))
 		.innerJoin(householdMembers, eq(householdMembers.userId, users.id))
-		.where(eq(matrixLinks.matrixUserId, matrixUserId));
-	return zeile ?? null;
+		.innerJoin(households, eq(households.id, householdMembers.householdId))
+		.where(eq(matrixLinks.matrixUserId, matrixUserId))
+		.orderBy(asc(householdMembers.beigetretenAm), asc(householdMembers.householdId));
+	// Ohne Mitgliedschaft keine Zeile → null (Schicht 3 bleibt strukturell).
+	if (zeilen.length === 0) return null;
+	return {
+		userId: zeilen[0].userId,
+		displayName: zeilen[0].displayName,
+		haushalte: zeilen.map(({ householdId, name, stichwort, rolle, standard }) => ({
+			householdId,
+			name,
+			stichwort,
+			rolle,
+			standard
+		}))
+	};
 }
 
 export async function verknuepfungFuerNutzer(

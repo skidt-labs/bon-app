@@ -51,6 +51,18 @@ describe('keinKassenbon', () => {
 		expect(keinKassenbon(bon)).toBeNull();
 	});
 
+	// Abschlusspruefung 04.12.2026: seit 0.15.0 kommt der PaddleOCR-Text Reihe fuer Reihe — die
+	// Artikelzeile traegt dann „Krustenbrot“, und „ust“ (USt) steckt darin.
+	it('haelt „Krustenbrot“ nicht fuer eine Steuerzeile', () => {
+		const bon = 'Baeckerei Beispiel\nKrustenbrot  3,50  B\nSUMME EUR  3,50\nKartenzahlung girocard\nTerminal-ID 12345678\nBetrag EUR  3,50';
+		expect(keinKassenbon(bon)).toBeNull();
+	});
+
+	it('erkennt USt weiter als Steuerwort', () => {
+		const bon = 'Kartenzahlung girocard\nTerminal-ID 12345678\nBetrag EUR 3,50\nUSt 7% 0,23';
+		expect(keinKassenbon(bon)).toBe('kein_bon_kartenbeleg');
+	});
+
 	it('laesst einen Cafe-Bon mit kontaktloser Kartenzahlung in Ruhe', () => {
 		const bon = 'Cafe Muster\nCappuccino 3,40\nGesamt 3,40\nVISA CONTACTLESS\nTrace-Nr 4711';
 		expect(keinKassenbon(bon)).toBeNull();

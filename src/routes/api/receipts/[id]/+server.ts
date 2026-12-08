@@ -9,9 +9,12 @@ import {
 	lernenNachtragen,
 	originalBeimEintragen,
 	KorrekturVerfehlt,
+	ZIEL_GESPERRT,
 	type Gelerntes
 } from '$lib/server/receipts/korrekturen';
 import { ablehnen, ueberschriebenProtokollieren } from '$lib/server/receipts/ablehnung';
+import { ZuordnungAbgewiesen, type AbschickErgebnis } from '$lib/server/zuordnung/senden';
+import { ABGESCHICKT } from '$lib/server/zuordnung/sperren';
 import type { RequestHandler } from './$types';
 
 /**
@@ -52,24 +55,37 @@ export const PUT: RequestHandler = async ({ params, request, locals }) => {
 	const doppelVon = await originalBeimEintragen(receipt, geparst.data);
 
 	let gelernt: Gelerntes[] = [];
+	// R2a: was beim Bestaetigen an verbundene Haushalte ging (oder wegfiel).
+	let zuordnung: AbschickErgebnis | undefined;
+	// R2a: „Meine Fassung speichern“ laesst Vormerkungen wegfallen — so viele (Hinweis der Seite).
+	let vormerkungenWeg = 0;
 	try {
 		gelernt = await db.transaction((tx) =>
 			korrekturenAnwenden(tx, receipt.id, geparst.data, {
 				bestaetigen: false,
 				userId: locals.user!.id,
+				k: locals.zugriff!,
+				beimAbschicken: (e) => (zuordnung = e),
 				// Nur ein bereits bestaetigter Bon laesst hier die Sichtbarkeit aendern.
 				// Bei einem ungeprueften bliebe sie ohnehin 'privat' — er wird erst beim
 				// Bestaetigen geteilt.
 				warBestaetigt: receipt.status === 'confirmed',
 				ausStatus: receipt.status,
 				doppelVon,
-				beimUeberschreiben: (z) => ueberschriebenProtokollieren('speichern', receipt.id, z)
+				beimUeberschreiben: (z) => {
+					ueberschriebenProtokollieren('speichern', receipt.id, z);
+					vormerkungenWeg = z.vormerkungen;
+				}
 			})
 		);
 	} catch (err) {
+		if (err instanceof ZuordnungAbgewiesen) error(err.status, err.message);
 		if (err instanceof KorrekturVerfehlt) {
 			// Status geaendert: nur Neuladen hilft. Zeilen passen nicht: die Seite bietet
 			// „Meine Fassung speichern“ an (ueberschreiben, Entwurf 2026-11-06-pruefhilfen, §4b).
+			// R2a: Bon von einem anderen Haushalt — nur die Kategorie ist aenderbar.
+			if (err.art === 'ziel') ablehnen('speichern', receipt.id, err.message, 'ziel', ZIEL_GESPERRT);
+			if (err.art === 'abgeschickt') ablehnen('speichern', receipt.id, err.message, 'abgeschickt', ABGESCHICKT);
 			if (err.art === 'status') ablehnen('speichern', receipt.id, err.message, 'status', 'Dieser Bon hat sich gerade geändert. Bitte die Seite neu laden.');
 			ablehnen('speichern', receipt.id, err.message, 'veraltet', 'Dieser Bon wurde inzwischen anderswo geändert — vielleicht in einem anderen Fenster.');
 		}
@@ -80,5 +96,5 @@ export const PUT: RequestHandler = async ({ params, request, locals }) => {
 	// Regel, damit derselbe Artikel beim naechsten Bon ohne Modellaufruf einsortiert wird.
 	await lernenNachtragen(receipt.id, gelernt);
 
-	return json({ ok: true });
+	return json({ ok: true, ...(zuordnung ? { zuordnung } : {}), ...(vormerkungenWeg > 0 ? { vormerkungenWeg } : {}) });
 };

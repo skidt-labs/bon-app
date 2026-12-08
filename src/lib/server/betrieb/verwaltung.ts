@@ -9,6 +9,9 @@ import {
 	einladungen,
 	instanz
 } from '$lib/server/db/schema';
+import { pgConstraint } from '$lib/server/db/fehler';
+import { stichwortSaeubern } from '$lib/server/haushalt/haushalt';
+import type { Rolle } from '$lib/server/haushalt/mitglieder';
 
 type Verbindung = typeof db;
 
@@ -31,6 +34,8 @@ export type HaushaltsZeile = {
 	bons: number;
 	/** Davon im Papierkorb (2.4) — die Gesamtzahl bleibt, sie sperrt das Loeschen des Haushalts. */
 	imPapierkorb: number;
+	/** 0.16.0: Stichwort fuer den Bot, null = keins. */
+	stichwort: string | null;
 	angelegtAm: Date;
 };
 
@@ -48,6 +53,7 @@ export async function haushalteUebersicht(d: Verbindung = db): Promise<Haushalts
 			mitglieder: sql<number>`(select count(*)::int from ${householdMembers} where ${householdMembers.householdId} = ${households}.${households.id})`,
 			bons: sql<number>`(select count(*)::int from ${receipts} where ${receipts.householdId} = ${households}.${households.id})`,
 			imPapierkorb: sql<number>`(select count(*)::int from ${receipts} where ${receipts.householdId} = ${households}.${households.id} and ${receipts.status} = 'verworfen')`,
+			stichwort: households.stichwort,
 			angelegtAm: households.createdAt
 		})
 		.from(households)
@@ -59,57 +65,108 @@ export type NutzerZeile = {
 	displayName: string;
 	email: string;
 	gesperrtAm: Date | null;
-	haushalt: string | null;
+	/** 0.16.0: alle Haushalte, Namen kommagetrennt nach Name sortiert; null = keiner. */
+	haushalte: string | null;
 };
 
-export async function nutzerUebersicht(): Promise<NutzerZeile[]> {
-	return db
+export async function nutzerUebersicht(d: Verbindung = db): Promise<NutzerZeile[]> {
+	// Eine Zeile je Nutzer, nicht je Mitgliedschaft (seit 0.16.0 kann es mehrere geben).
+	return d
 		.select({
 			id: users.id,
 			displayName: users.displayName,
 			email: users.email,
 			gesperrtAm: users.gesperrtAm,
-			haushalt: households.name
+			haushalte: sql<string | null>`(select string_agg(h.name, ', ' order by h.name) from ${householdMembers} m join ${households} h on h.id = m.household_id where m.user_id = ${users}.${users.id})`
 		})
 		.from(users)
-		.leftJoin(householdMembers, eq(householdMembers.userId, users.id))
-		.leftJoin(households, eq(households.id, householdMembers.householdId))
 		.orderBy(desc(users.createdAt));
 }
 
-/**
- * Einen Haushalt anlegen und eine Einladung dafuer erzeugen — OHNE selbst beizutreten.
- *
- * Das ist die strukturelle Absicherung der ganzen Rolle: es gibt keine unsichtbare
- * Anwesenheit. Wer die Einladung einloest, wird erster Verwalter. Will der Betreiber
- * selbst hinein, muss er sie einloesen und steht danach in der Mitgliederliste wie jeder
- * andere — und sieht auch dann keine privaten Bons, weil die Sichtbarkeitsbedingung die
- * Rolle nicht kennt.
- *
- * `erstelltVon` bleibt darum leer: die Einladung gehoert dem Haushalt, nicht dem
- * Betreiber, und es gibt in diesem Haushalt noch niemanden, auf den sie zeigen koennte.
- */
-export async function haushaltAnlegenMitEinladung(
-	name: string,
+type NeueEinladung = { rolle: Rolle; token: string; laeuftAbAm: Date };
+
+async function einladungEintragen(
+	tx: Pick<Verbindung, 'insert'>,
+	householdId: string,
+	rolle: Rolle,
 	betreiberUserId: string,
-	tage: number = STANDARD_LAUFZEIT_TAGE
-): Promise<{ householdId: string; token: string; laeuftAbAm: Date }> {
+	tage: number
+): Promise<NeueEinladung> {
 	const token = randomBytes(32).toString('base64url');
 	const laeuftAbAm = new Date(Date.now() + tage * 24 * 60 * 60 * 1000);
-	return db.transaction(async (tx) => {
-		const [h] = await tx
-			.insert(households)
-			.values({ name, slug: randomUUID() })
-			.returning({ id: households.id });
-		await tx.insert(einladungen).values({
-			householdId: h.id,
-			tokenHash: hashToken(token),
-			rolle: 'verwalter',
-			erstelltVon: betreiberUserId,
-			laeuftAbAm
-		});
-		return { householdId: h.id, token, laeuftAbAm };
+	await tx.insert(einladungen).values({
+		householdId,
+		tokenHash: hashToken(token),
+		rolle,
+		erstelltVon: betreiberUserId,
+		laeuftAbAm
 	});
+	return { rolle, token, laeuftAbAm };
+}
+
+/**
+ * Einen Haushalt anlegen und je gewuenschter Rolle eine Einladung erzeugen — OHNE selbst
+ * beizutreten.
+ *
+ * Das ist die strukturelle Absicherung der ganzen Rolle: es gibt keine unsichtbare
+ * Anwesenheit. Will der Betreiber selbst hinein, muss er eine Einladung einloesen und
+ * steht danach in der Mitgliederliste wie jeder andere — und sieht auch dann keine
+ * privaten Bons, weil die Sichtbarkeitsbedingung die Betriebsrolle nicht kennt.
+ *
+ * Ungueltiges oder vergebenes Stichwort → nichts angelegt (eine Transaktion).
+ */
+export async function haushaltAnlegen(
+	name: string,
+	stichwort: string | null,
+	rollen: Rolle[],
+	betreiberUserId: string,
+	tage: number = STANDARD_LAUFZEIT_TAGE
+): Promise<{ householdId: string; einladungen: NeueEinladung[] } | 'ungueltig' | 'vergeben'> {
+	const sauber = stichwortSaeubern(stichwort);
+	if (sauber === 'ungueltig') return 'ungueltig';
+	try {
+		return await db.transaction(async (tx) => {
+			const [h] = await tx
+				.insert(households)
+				.values({ name, slug: randomUUID(), stichwort: sauber })
+				.returning({ id: households.id });
+			const neu: NeueEinladung[] = [];
+			for (const rolle of rollen) neu.push(await einladungEintragen(tx, h.id, rolle, betreiberUserId, tage));
+			return { householdId: h.id, einladungen: neu };
+		});
+	} catch (e) {
+		if (pgConstraint(e) === 'households_stichwort_unique') return 'vergeben';
+		throw e;
+	}
+}
+
+/** Weitere Einladung fuer einen bestehenden Haushalt (z. B. einer ohne Besitzer). */
+export async function betriebEinladungErzeugen(
+	householdId: string,
+	rolle: Rolle,
+	betreiberUserId: string,
+	tage: number = STANDARD_LAUFZEIT_TAGE
+): Promise<NeueEinladung> {
+	return einladungEintragen(db, householdId, rolle, betreiberUserId, tage);
+}
+
+export async function betriebStichwortSetzen(
+	householdId: string,
+	stichwort: string | null,
+	d: Verbindung = db
+): Promise<'ok' | 'ungueltig' | 'vergeben'> {
+	const sauber = stichwortSaeubern(stichwort);
+	if (sauber === 'ungueltig') return 'ungueltig';
+	try {
+		// Savepoint: in einer aeusseren Transaktion (Test) bricht ein Unique-Fehler sonst alles ab.
+		await d.transaction(async (tx) => {
+			await tx.update(households).set({ stichwort: sauber }).where(eq(households.id, householdId));
+		});
+		return 'ok';
+	} catch (e) {
+		if (pgConstraint(e) === 'households_stichwort_unique') return 'vergeben';
+		throw e;
+	}
 }
 
 export class HaushaltNichtLeer extends Error {}

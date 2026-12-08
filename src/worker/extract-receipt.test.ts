@@ -61,6 +61,7 @@ function deps(over = {}) {
     // getRetryInfo nicht selbst überschreiben. Tests zum ausgeschöpften Budget
     // (weiter unten) überschreiben das gezielt.
     getRetryInfo: vi.fn(async () => ({ retryCount: 0, retryLimit: 3 })),
+    bekannteHaendler: vi.fn(async (_receiptId: string) => [] as string[]),
     ...over
   };
 }
@@ -75,6 +76,26 @@ describe('handleExtractJobs', () => {
     const d = deps();
     await handleExtractJobs([job('r1'), job('r2')] as never, d as never);
     expect(d.saveResult).toHaveBeenCalledTimes(2);
+  });
+
+  it('gleicht den Händlernamen an die bekannten Händler des Haushalts an (Erkennung optimieren)', async () => {
+    const d = deps({
+      provider: { id: 'test', model: 'test-1', extract: vi.fn(async () => extraktionsErgebnis({ ...extracted, merchantName: 'MUSTERLADENGMBH' })) },
+      bekannteHaendler: vi.fn(async () => ['Musterladen'])
+    });
+    await handleExtractJobs([job('r1')] as never, d as never);
+    expect(d.bekannteHaendler).toHaveBeenCalledWith('r1');
+    expect(d.saveResult.mock.calls[0][0].result.merchantName).toBe('Musterladen');
+  });
+
+  it('scheitert das Laden der bekannten Händler, wird der Bon trotzdem gespeichert', async () => {
+    const d = deps({
+      provider: { id: 'test', model: 'test-1', extract: vi.fn(async () => extraktionsErgebnis({ ...extracted, merchantName: 'MUSTERLADENGMBH' })) },
+      bekannteHaendler: vi.fn(async () => { throw new Error('weg'); })
+    });
+    await handleExtractJobs([job('r1')] as never, d as never);
+    expect(d.saveResult.mock.calls[0][0].result.merchantName).toBe('MUSTERLADENGMBH');
+    expect(d.markFailed).not.toHaveBeenCalled();
   });
 
   it('reicht das Ergebnis mit leerer Beanstandungsliste weiter', async () => {
@@ -268,6 +289,59 @@ describe('handleExtractJobs', () => {
     const args = d.saveResult.mock.calls[0][0];
     expect(args.result.items[0]).toMatchObject({ quantity: '2', unit: 'stk', unitPriceCents: 109, totalPriceCents: 218 });
     expect(args.problems.some((p) => p.includes('aus der Mengenzeile darüber übernommen'))).toBe(true);
+  });
+
+  // 0.14.0: die Lesung vom Hochladen nur fuer GENAU das gespeicherte Bild (Review Focus 4:
+  // „Neu lesen“/„Bild bearbeiten“ duerfen keine alte Lesung benutzen).
+  describe('vorab und PDF', () => {
+    const vorab = { bildPfad: '2026/11/a.webp', text: 'T', zeilen: null, lauf: { engine: 'paddleocr' as const, durationMs: 1, options: {} }, quelle: 'ocr' as const };
+    const mitDaten = (data: Record<string, unknown>) => ({ ...job('r1'), data: { receiptId: 'r1', ...data } });
+    // vi.fn() ohne Parameter typisiert die Aufrufe als leeres Tupel — die Optionen von Hand.
+    const optionen = (d: { provider: { extract: { mock: { calls: unknown[] } } } }) =>
+      (d.provider.extract.mock.calls[0] as unknown[])[2] as { vorab?: unknown; pdfText?: unknown };
+
+    it('gleiches Bild: die Lesung geht an den Anbieter', async () => {
+      const d = deps({ dateienVon: vi.fn(async () => ({ imagePath: '2026/11/a.webp', pdfPath: null })) });
+      await handleExtractJobs([mitDaten({ vorab })] as never, d as never);
+      expect(optionen(d)).toMatchObject({ vorab: { text: 'T', zeilen: null, lauf: vorab.lauf } });
+    });
+
+    it('anderes Bild: keine Lesung', async () => {
+      const d = deps({ dateienVon: vi.fn(async () => ({ imagePath: '2026/11/neu.webp', pdfPath: null })) });
+      await handleExtractJobs([mitDaten({ vorab })] as never, d as never);
+      expect(optionen(d).vorab).toBeUndefined();
+    });
+
+    it('ohne dateienVon: nie', async () => {
+      const d = deps();
+      await handleExtractJobs([mitDaten({ vorab })] as never, d as never);
+      expect(optionen(d).vorab).toBeUndefined();
+    });
+
+    it('PDF-Bon ohne passende Lesung: Textebene aus dem gespeicherten PDF', async () => {
+      const pdfTextVon = vi.fn(async () => 'PDF-TEXT');
+      const d = deps({ dateienVon: vi.fn(async () => ({ imagePath: '2026/11/a.webp', pdfPath: '2026/11/a.pdf' })), pdfTextVon });
+      await handleExtractJobs([mitDaten({})] as never, d as never);
+      expect(pdfTextVon).toHaveBeenCalledWith('2026/11/a.pdf');
+      expect(optionen(d)).toMatchObject({ pdfText: 'PDF-TEXT' });
+    });
+
+    // Abschlusspruefung 0.14.0, Klein 4: scheiterte beim Hochladen nur die OCR (Zeilen fehlen), liest
+    // der Worker selbst — mit laengerer Frist —, sonst fehlten Markierung und Randpreise fuer immer.
+    it('PDF-Lesung ohne Zeilen: nur der Text, die OCR liest der Worker selbst', async () => {
+      const d = deps({ dateienVon: vi.fn(async () => ({ imagePath: '2026/11/a.webp', pdfPath: '2026/11/a.pdf' })), pdfTextVon: vi.fn() });
+      await handleExtractJobs([mitDaten({ vorab: { ...vorab, quelle: 'pdf-text', zeilen: null } })] as never, d as never);
+      expect(optionen(d).vorab).toBeUndefined();
+      expect(optionen(d)).toMatchObject({ pdfText: 'T' });
+    });
+
+    it('PDF-Bon mit passender Lesung aus der Textebene: kein zweites pdftotext', async () => {
+      const pdfTextVon = vi.fn(async () => 'PDF-TEXT');
+      const d = deps({ dateienVon: vi.fn(async () => ({ imagePath: '2026/11/a.webp', pdfPath: '2026/11/a.pdf' })), pdfTextVon });
+      await handleExtractJobs([mitDaten({ vorab: { ...vorab, quelle: 'pdf-text' } })] as never, d as never);
+      expect(pdfTextVon).not.toHaveBeenCalled();
+      expect(optionen(d)).toMatchObject({ pdfText: 'T' });
+    });
   });
 
   // Abschlusspruefung 0.12.0, Wichtig 2: eine positiv gelesene Pfandrueckgabe kommt schon

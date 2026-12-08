@@ -1,4 +1,5 @@
 import { asc, inArray, sql } from 'drizzle-orm';
+import { zeileZaehltBeiUns } from '$lib/server/zuordnung/zaehlen';
 import type { db as Db } from '$lib/server/db';
 import { receiptItems } from '$lib/server/db/schema';
 import { tagesgrenzen } from '$lib/server/zeit';
@@ -47,14 +48,22 @@ export async function exportLaden(
 						unitPriceCents: receiptItems.unitPriceCents,
 						totalPriceCents: receiptItems.totalPriceCents,
 						categoryId: receiptItems.categoryId,
-						appliesToLine: receiptItems.appliesToLine
+						appliesToLine: receiptItems.appliesToLine,
+						// R2a: an wen abgegeben (offen oder angenommen) — sonst null. Die Zeile bleibt drin:
+						// die Datei entspricht dem Papier.
+						abgegebenAn: sql<string | null>`(select h.name from zuordnungen z join households h on h.id = z.ziel_household_id where z.id = "receipt_items"."zuordnung_id" and z.status in ('offen', 'angenommen'))`,
+						zaehltBeiUns: zeileZaehltBeiUns
 					})
 					.from(receiptItems)
 					.where(inArray(receiptItems.receiptId, bons.map((b) => b.id)))
 					.orderBy(asc(receiptItems.receiptId), asc(receiptItems.lineNo));
 
 	const monatVonBon = new Map(bons.map((b) => [b.id, b.tag.slice(0, 7)]));
-	const behalten = kriterienAktiv(kriterien) ? new Set(positionsTreffer(positionen, kriterien, monatVonBon)) : null;
+	// Mit Positionsmerkmal nach derselben Regel wie die Kopfzahl: abgegebene Zeilen zaehlen beim
+	// Ziel und passen hier nie (R2a). Ohne Merkmal: alle Zeilen, wie auf dem Papier.
+	const behalten = kriterienAktiv(kriterien)
+		? new Set(positionsTreffer(positionen.filter((p) => p.zaehltBeiUns), kriterien, monatVonBon))
+		: null;
 	const jeBon = new Map<string, typeof positionen>();
 	for (const p of positionen) jeBon.set(p.receiptId, [...(jeBon.get(p.receiptId) ?? []), p]);
 	const knoten = new Map(stamm.kategorien.map((c) => [c.id, c]));
@@ -77,7 +86,8 @@ export async function exportLaden(
 				unitPriceCents: p.unitPriceCents,
 				totalPriceCents: p.totalPriceCents,
 				kategorie: kategorie?.name ?? null,
-				oberkategorie: ober?.name ?? null
+				oberkategorie: ober?.name ?? null,
+				abgegebenAn: p.abgegebenAn
 			});
 		}
 	}

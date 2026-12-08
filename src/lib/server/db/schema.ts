@@ -14,9 +14,11 @@ import {
 	foreignKey,
 	primaryKey,
 	customType,
+	check,
 	type AnyPgColumn
 } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
+import type { OcrZeileKurz } from '../ocr/anbieter';
 
 export const households = pgTable('households', {
 	id: uuid('id').primaryKey().defaultRandom(),
@@ -34,8 +36,20 @@ export const households = pgTable('households', {
 	// der Unique-Index macht das zu einem Datenbank-Constraint, nicht zu einer
 	// Zusicherung im Anwendungscode.
 	slug: text('slug').notNull().unique().default('default'),
+	/**
+	 * Stichwort fuer den Bot (0.16.0): steht es in der Bildunterschrift, geht der Bon in
+	 * diesen Haushalt. Klein, 2–20 Zeichen aus a-z, 0-9, „-“; „privat“ ist das Wort fuer
+	 * private Bons und deshalb kein Stichwort. null = ueber den Bot nur als Standard erreichbar.
+	 */
+	stichwort: text('stichwort').unique(),
+	/**
+	 * Regel B (Erkennung optimieren, 0.18.0): saubere Bons ohne Menschen bestaetigen — nur wenn
+	 * alle Pruefungen bestehen, der Haendler bekannt ist und jede Kategorie gelernt ist
+	 * (bons/autoBestaetigen.ts). Schalten duerfen Besitzer und Verwalter.
+	 */
+	autoBestaetigen: boolean('auto_bestaetigen').notNull().default(false),
 	createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
-});
+}, (t) => [check('households_stichwort_form', sql`${t.stichwort} ~ '^[a-z0-9-]{2,20}$' and ${t.stichwort} <> 'privat'`)]);
 
 export const users = pgTable('users', {
 	id: uuid('id').primaryKey().defaultRandom(),
@@ -136,33 +150,44 @@ export const instanz = pgTable('instanz', {
 	geaendertAm: timestamp('geaendert_am', { withTimezone: true }).notNull().defaultNow()
 });
 
-export const rolle = pgEnum('rolle', ['verwalter', 'mitglied']);
+/**
+ * Rollen je Haushalt (0.16.0, Entwurf 2026-12-04-haushalte). Was jede darf, steht in
+ * zugriff/faehigkeiten.ts. Migration 0037 hat das Enum NEU angelegt statt `ADD VALUE` —
+ * der Migrator faehrt alle offenen Migrationen in einer Transaktion, und ein neuer
+ * Enum-Wert ist darin vor dem Commit nicht verwendbar.
+ */
+export const rolle = pgEnum('rolle', ['besitzer', 'verwalter', 'mitglied', 'bon_scanner']);
 
 /**
  * Wer zu welchem Haushalt gehoert und was er dort darf.
  *
- * Die Eindeutigkeit steht auf `user_id`, NICHT auf dem Paar: ein Nutzer gehoert zu
- * genau einem Haushalt. Die Sitzung traegt einen Haushalt, jede Abfrage filtert auf
- * einen Haushalt — eine zweite Mitgliedschaft waere kein Feature, sondern ein
- * Zustand, in dem nicht entscheidbar ist, welcher Haushalt gemeint war. Die Regel
- * gehoert deshalb in die Datenbank, nicht in die Oberflaeche. Sie spaeter zu lockern
- * ist eine Zeile Migration.
+ * Seit 0.16.0 kann ein Mensch Mitglied MEHRERER Haushalte sein — eindeutig ist das Paar
+ * (Haushalt, Mensch). Welcher Haushalt gerade gemeint ist, sagt die Sitzung
+ * (`sessions.haushalt_id`); fehlt sie, gilt die Standard-Mitgliedschaft (`standard`,
+ * hoechstens eine je Mensch — Teilindex). Bot und Anmeldung landen dort.
  *
- * Die Rolle sagt, was jemand TUN darf — nie, was er SIEHT. Sichtbarkeit haengt allein
- * an `sichtbarkeit` und am Eigentuemer.
+ * Die Rolle sagt, was jemand TUN darf. Sicht schraenkt sie nur fuer den Bon-Scanner ein
+ * (zugriff/sichtbar.ts) — erweitern kann sie sie nie.
  */
-export const householdMembers = pgTable('household_members', {
-	id: uuid('id').primaryKey().defaultRandom(),
-	householdId: uuid('household_id')
-		.notNull()
-		.references(() => households.id, { onDelete: 'cascade' }),
-	userId: uuid('user_id')
-		.notNull()
-		.unique()
-		.references(() => users.id, { onDelete: 'cascade' }),
-	rolle: rolle('rolle').notNull(),
-	beigetretenAm: timestamp('beigetreten_am', { withTimezone: true }).notNull().defaultNow()
-});
+export const householdMembers = pgTable(
+	'household_members',
+	{
+		id: uuid('id').primaryKey().defaultRandom(),
+		householdId: uuid('household_id')
+			.notNull()
+			.references(() => households.id, { onDelete: 'cascade' }),
+		userId: uuid('user_id')
+			.notNull()
+			.references(() => users.id, { onDelete: 'cascade' }),
+		rolle: rolle('rolle').notNull(),
+		standard: boolean('standard').notNull().default(false),
+		beigetretenAm: timestamp('beigetreten_am', { withTimezone: true }).notNull().defaultNow()
+	},
+	(t) => [
+		unique('household_members_haushalt_nutzer_unique').on(t.householdId, t.userId),
+		uniqueIndex('household_members_ein_standard').on(t.userId).where(sql`standard`)
+	]
+);
 
 /**
  * Ein Einmal-Link, um einem bestehenden Haushalt beizutreten. Erzeugt vom Verwalter,
@@ -191,7 +216,9 @@ export const sessions = pgTable('sessions', {
 	userId: uuid('user_id')
 		.notNull()
 		.references(() => users.id, { onDelete: 'cascade' }),
-	expiresAt: timestamp('expires_at', { withTimezone: true }).notNull()
+	expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+	/** Der aktive Haushalt (0.16.0). null = Standardhaushalt; siehe validateSession. */
+	haushaltId: uuid('haushalt_id').references(() => households.id, { onDelete: 'set null' })
 });
 
 export const receiptStatus = pgEnum('receipt_status', [
@@ -209,8 +236,21 @@ export const receiptStatus = pgEnum('receipt_status', [
 	// endgueltig geloescht. Ein eigener Status statt einer Spalte, weil Berichte, Budgets,
 	// Posteingang und Stapel schon nach ausdruecklichen Status fragen — so faellt ein
 	// verworfener Bon dort heraus, ohne dass eine Abfrage einen neuen Filter braucht.
-	'verworfen'
+	'verworfen',
+	// R2a (Entwurf 2026-12-07-haushalte-r2a): ein Ziel-Bon, den ein verbundener Haushalt
+	// geschickt hat und der hier noch angenommen oder abgelehnt werden muss (Eingang „fragen").
+	// Zaehlt nirgends, wie jeder Status ausser 'confirmed'.
+	'eingang'
 ]);
+
+/** R2a: was mit Positionen geschieht, die ein verbundener Haushalt schickt. */
+export const eingangsModus = pgEnum('eingangs_modus', ['direkt', 'fragen']);
+export const verbindungStatus = pgEnum('verbindung_status', ['angefragt', 'verbunden']);
+/**
+ * R2a: Stand einer Zuordnung. Beim Absender zaehlen die Zeilen einer Zuordnung `offen` oder
+ * `angenommen` NICHT (zuordnung/zaehlen.ts); `abgelehnt` und `zurueckgenommen` geben sie zurueck.
+ */
+export const zuordnungStatus = pgEnum('zuordnung_status', ['offen', 'angenommen', 'abgelehnt', 'zurueckgenommen']);
 
 export const lineType = pgEnum('line_type', [
 	'article',
@@ -303,6 +343,8 @@ export const receipts = pgTable(
 		 * beim Wiederoeffnen angekreuzt oder leer zeigen.
 		 */
 		privatGewuenscht: boolean('privat_gewuenscht'),
+		/** Regel B: ohne Menschen bestaetigt (confirmed_by bleibt null). Daraus wird nichts gelernt. */
+		autoBestaetigt: boolean('auto_bestaetigt').notNull().default(false),
 		// Idempotenz-Schlüssel für Bons aus Matrix. Nach einem Neustart oder einem
 		// erneuten /sync liefert Matrix dieselben Ereignisse noch einmal; ohne diese
 		// Bedingung entstünde für jedes Bild ein zweiter Bon. Derselbe Fehler wie in
@@ -310,8 +352,16 @@ export const receipts = pgTable(
 		// Mal vorher verhindert. Nullable, weil Kamera- und Upload-Bons keine haben;
 		// Postgres lässt beliebig viele NULL in einer eindeutigen Spalte zu.
 		matrixEventId: text('matrix_event_id').unique(),
-		imagePath: text('image_path').notNull(),
-		thumbPath: text('thumb_path').notNull(),
+		// R2a: null = Bon ohne Bild — ein Ziel-Bon, der aus Positionen eines anderen Haushalts
+		// entstanden ist. Bild-, Vorschau- und Vergleichsrouten antworten dann 404.
+		imagePath: text('image_path'),
+		thumbPath: text('thumb_path'),
+		/**
+		 * R2a: gesetzt = dieser Bon ist ein Ziel-Bon (zuordnung/zielbon.ts `istZielBon`). Ohne
+		 * Foto, privat und Verwerfen gesperrt; ON DELETE SET NULL, damit das Loeschen einer
+		 * Zuordnungszeile den Bon nicht mitnimmt.
+		 */
+		zuordnungId: uuid('zuordnung_id').references((): AnyPgColumn => zuordnungen.id, { onDelete: 'set null' }),
 		/**
 		 * Der Bon, von dem dieser vermutlich ein zweites Foto ist — gesetzt vom Worker nach
 		 * dem Auslesen (bons/doppelt.ts), geleert, sobald ein Mensch „eigener Einkauf" sagt.
@@ -335,13 +385,26 @@ export const receipts = pgTable(
 		// (bons/bild.ts). null = nie bearbeitet; „Original wiederherstellen" setzt es zurueck.
 		originalImagePath: text('original_image_path'),
 		originalThumbPath: text('original_thumb_path'),
+		/**
+		 * Das hochgeladene PDF eines E-Bons (0.14.0, Migration 0036) — `<jahr>/<monat>/<uuid>.pdf`
+		 * neben dem gerenderten Bild. null bei Fotos. Wer Bilddateien eines Bons loescht, loescht
+		 * auch dieses (Lint-Test bons/dateien.lint.test.ts).
+		 */
+		pdfPath: text('pdf_path'),
+		/**
+		 * Schluessel des Fotos in der Offline-Warteschlange des Browsers (0.14.0, Migration 0036).
+		 * Schickt die Warteschlange dasselbe Foto noch einmal, weil die Antwort verloren ging (der
+		 * Upload liest jetzt bis zu 15 s vorab), erkennt der Server es daran — eindeutig je Nutzer.
+		 */
+		clientUploadId: text('client_upload_id'),
 		createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 		confirmedAt: timestamp('confirmed_at', { withTimezone: true }),
 		confirmedBy: uuid('confirmed_by').references(() => users.id)
 	},
 	(t) => [
 		index('receipts_household_status_idx').on(t.householdId, t.status),
-		index('receipts_purchased_at_idx').on(t.purchasedAt)
+		index('receipts_purchased_at_idx').on(t.purchasedAt),
+		uniqueIndex('receipts_client_upload_unique').on(t.uploadedBy, t.clientUploadId)
 	]
 );
 
@@ -375,7 +438,15 @@ export const receiptItems = pgTable(
 		categorySource: categorySource('category_source'),
 		// 0-100. null heisst „keine Aussage“ — etwa bei 'manual', wo Konfidenz
 		// bedeutungslos ist. Eine erfundene 100 waere eine Behauptung.
-		confidence: integer('confidence')
+		confidence: integer('confidence'),
+		/**
+		 * R2a: Vormerkung — diese Artikelzeile soll beim Bestaetigen an diesen Haushalt gehen.
+		 * Nur `article`; mitwandernde Zeilen (Pfand, Rabatt, Treue mit applies_to_line) folgen
+		 * ihrer Artikelzeile ohne eigene Vormerkung.
+		 */
+		fuerHouseholdId: uuid('fuer_household_id').references(() => households.id, { onDelete: 'set null' }),
+		/** R2a: abgeschickt — die Zuordnung, mit der diese Zeile (samt Mitwandernden) ging. */
+		zuordnungId: uuid('zuordnung_id').references((): AnyPgColumn => zuordnungen.id, { onDelete: 'set null' })
 	},
 	(t) => [
 		unique('receipt_items_line_unique').on(t.receiptId, t.lineNo),
@@ -405,6 +476,71 @@ export const receiptItems = pgTable(
 		}).onDelete('set null')
 	]
 );
+
+/**
+ * R2a: zwei Haushalte, die einander Positionen schicken duerfen. Eine Zeile je Paar — in
+ * beide Richtungen eindeutig (Index auf least/greatest, von Hand in 0038). Jede Seite
+ * stellt nur ihre EIGENEN Spalten ein (von* fuer den anfragenden, an* fuer den angefragten).
+ *
+ * ============ ACHTUNG: VON HAND ERGAENZTE MIGRATION ============
+ * Der Paar-Index (`haushalt_verbindungen_paar_unique` auf least/greatest) steht nur in
+ * drizzle/0038_verbindungen_zuordnung.sql; drizzle kann Ausdrucks-Indizes so nicht
+ * beschreiben. Wer `npm run db:generate` laufen laesst, sieht ihn nicht als Differenz.
+ * ==============================================================
+ */
+export const haushaltVerbindungen = pgTable(
+	'haushalt_verbindungen',
+	{
+		id: uuid('id').primaryKey().defaultRandom(),
+		vonHouseholdId: uuid('von_household_id')
+			.notNull()
+			.references(() => households.id, { onDelete: 'cascade' }),
+		anHouseholdId: uuid('an_household_id')
+			.notNull()
+			.references(() => households.id, { onDelete: 'cascade' }),
+		status: verbindungStatus('status').notNull().default('angefragt'),
+		// Eingang = was mit Positionen geschieht, die DIESE Seite bekommt.
+		vonEingang: eingangsModus('von_eingang').notNull().default('direkt'),
+		anEingang: eingangsModus('an_eingang').notNull().default('direkt'),
+		// Preise teilen: schon im Entwurf, wirksam erst mit R3 (Angebotsalarm).
+		vonPreiseTeilen: boolean('von_preise_teilen').notNull().default(false),
+		anPreiseTeilen: boolean('an_preise_teilen').notNull().default(false),
+		angefragtVon: uuid('angefragt_von').references(() => users.id, { onDelete: 'set null' }),
+		createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+		verbundenAm: timestamp('verbunden_am', { withTimezone: true })
+	},
+	(t) => [check('haushalt_verbindungen_nicht_selbst', sql`${t.vonHouseholdId} <> ${t.anHouseholdId}`)]
+);
+
+/**
+ * R2a: ein Paket Positionen, das ein Haushalt einem verbundenen geschickt hat. Im Ziel wird
+ * daraus genau EIN Bon (`ziel_receipt_id`, eindeutig).
+ *
+ * `quelle_receipt_id` ON DELETE SET NULL: wird der Absender-Bon endgueltig geloescht, bleibt
+ * der Ziel-Bon bestehen (eigenstaendig). `eigenstaendig_am` wird gesetzt, sobald der Quell-Bon
+ * in den Papierkorb geht oder geloescht wird, und bleibt auch nach dem Wiederherstellen.
+ */
+export const zuordnungen = pgTable('zuordnungen', {
+	id: uuid('id').primaryKey().defaultRandom(),
+	quelleReceiptId: uuid('quelle_receipt_id').references((): AnyPgColumn => receipts.id, { onDelete: 'set null' }),
+	vonHouseholdId: uuid('von_household_id')
+		.notNull()
+		.references(() => households.id, { onDelete: 'cascade' }),
+	zielHouseholdId: uuid('ziel_household_id')
+		.notNull()
+		.references(() => households.id, { onDelete: 'cascade' }),
+	zielReceiptId: uuid('ziel_receipt_id')
+		.unique('zuordnungen_ziel_receipt_id_unique')
+		.references((): AnyPgColumn => receipts.id, { onDelete: 'set null' }),
+	status: zuordnungStatus('status').notNull().default('offen'),
+	absenderUserId: uuid('absender_user_id').references(() => users.id, { onDelete: 'set null' }),
+	// Jemand im Ziel hat den Bon angefasst (angenommen, Kategorie geaendert): ab dann kein Zuruecknehmen.
+	angefasstAm: timestamp('angefasst_am', { withTimezone: true }),
+	// Jemand im Ziel hat den Bon geoeffnet — bis dahin steht er im Eingang des Posteingangs.
+	gesehenAm: timestamp('gesehen_am', { withTimezone: true }),
+	eigenstaendigAm: timestamp('eigenstaendig_am', { withTimezone: true }),
+	createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
+});
 
 export const extractionRuns = pgTable('extraction_runs', {
 	id: uuid('id').primaryKey().defaultRandom(),
@@ -459,7 +595,8 @@ export const extractionRuns = pgTable('extraction_runs', {
 	 * `OCR_INCLUDE_BOXES=true`. Kein leeres Array fuer "keine Boxen angefordert" — das
 	 * saehe aus wie "OCR fand keine Zeile".
 	 */
-	ocrZeilen: jsonb('ocr_zeilen').$type<{ text: string; box: [number, number, number, number]; confidence: number | null }[]>(),
+	// `ecken` seit 0.15.0 (nur PaddleOCR) — aeltere Laeufe haben keine und gelten als gerade.
+	ocrZeilen: jsonb('ocr_zeilen').$type<OcrZeileKurz[]>(),
 	durationMs: integer('duration_ms'),
 	itemCount: integer('item_count'),
 	sumMatch: boolean('sum_match'),
@@ -588,6 +725,14 @@ export const productAliases = pgTable(
 	'product_aliases',
 	{
 		id: uuid('id').primaryKey().defaultRandom(),
+		/**
+		 * 0.16.0: steht hier, obwohl er ueber das Produkt bekannt waere — die Eindeutigkeit
+		 * braucht ihn. Vorher galt (Haendler, Text) ueber ALLE Haushalte, und lernte ein
+		 * zweiter Haushalt denselben Text, haengte das die Regel des ersten still um.
+		 */
+		householdId: uuid('household_id')
+			.notNull()
+			.references(() => households.id, { onDelete: 'cascade' }),
 		productId: uuid('product_id')
 			.notNull()
 			.references(() => products.id, { onDelete: 'cascade' }),
@@ -603,10 +748,11 @@ export const productAliases = pgTable(
 		// auf UNTERSCHIEDLICHE Produkte anlegen, sobald der Haendler unbekannt ist
 		// (haeufiger Fall, kein Ausnahmefall). Ein zusaetzlicher PARTIELLER Unique-Index
 		// deckt genau diesen Fall ab:
-		//     CREATE UNIQUE INDEX product_aliases_raw_text_no_merchant_unique
-		//       ON product_aliases (raw_text_normalized) WHERE merchant_id IS NULL;
-		// Drizzle 0.45 kann die WHERE-Klausel nicht ausdruecken — der Index steht
-		// handgeschrieben in drizzle/0009_product_aliases_null_merchant_unique.sql und
+		//     CREATE UNIQUE INDEX product_aliases_haushalt_text_ohne_haendler_unique
+		//       ON product_aliases (household_id, raw_text_normalized) WHERE merchant_id IS NULL;
+		// (seit 0037 je Haushalt; bis dahin product_aliases_raw_text_no_merchant_unique
+		// ohne household_id). Drizzle 0.45 kann die WHERE-Klausel nicht ausdruecken — der
+		// Index steht handgeschrieben in drizzle/0009_… bzw. 0037_haushalte.sql und
 		// NIRGENDS in diesem File. `db:generate` sieht ihn nicht und kann ihn weder
 		// anzeigen noch zurueckdrehen. Gegenprobe nach jeder Schemaaenderung:
 		//     RUN_DB_TESTS=1 npx vitest run src/lib/server/db/fk-integrity.db.test.ts
@@ -617,7 +763,7 @@ export const productAliases = pgTable(
 		createdFrom: text('created_from').notNull().default('manual'),
 		createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
 	},
-	(t) => [unique('product_aliases_merchant_text_unique').on(t.merchantId, t.rawTextNormalized)]
+	(t) => [unique('product_aliases_haushalt_merchant_text_unique').on(t.householdId, t.merchantId, t.rawTextNormalized)]
 );
 
 export const productTags = pgTable(

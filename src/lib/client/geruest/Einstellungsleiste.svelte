@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { page } from '$app/state';
 	/**
 	 * Die Unterleiste der Einstellungen. Stand vorher wortwoertlich in jeder
 	 * Einstellungsseite; mit der dritten Seite (Budgets) waere es die dritte Abschrift
@@ -7,6 +8,8 @@
 	const ZIELE = [
 		{ id: 'haushalt', weg: '/settings/household', titel: 'Haushalt' },
 		{ id: 'budgets', weg: '/settings/budgets', titel: 'Budgets' },
+		// R2a: nur fuer Besitzer und Verwalter (`darf.verbinden` aus dem Layout).
+		{ id: 'verbindungen', weg: '/settings/verbindungen', titel: 'Verbindungen' },
 		{ id: 'matrix', weg: '/settings/matrix', titel: 'Matrix-Bot' }
 	] as const;
 
@@ -14,7 +17,7 @@
 </script>
 
 <nav class="mb-4 flex flex-wrap gap-2 text-[13px] font-bold" aria-label="Einstellungen">
-	{#each ZIELE as z (z.id)}
+	{#each ZIELE.filter((z) => z.id !== 'verbindungen' || page.data.darf?.verbinden) as z (z.id)}
 		{@const ist = z.id === aktiv}
 		<a
 			href={z.weg}

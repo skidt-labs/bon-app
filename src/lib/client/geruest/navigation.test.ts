@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { aktiveSeite, leisteUntenSichtbar, SEITEN, HANDY_ZIELE } from './navigation';
+import { aktiveSeite, leisteUntenSichtbar, SEITEN, HANDY_ZIELE, seitenFuer, handyZieleFuer } from './navigation';
 
 describe('aktiveSeite', () => {
 	it('ordnet jeden Weg der richtigen Seite zu', () => {
@@ -69,5 +69,22 @@ describe('HANDY_ZIELE', () => {
 	// ein Ziel dazu, ohne dass das Raster mitwaechst, rutschen die Knoepfe uebereinander.
 	it('hat genau so viele Handy-Ziele, wie das Raster Spalten hat (grid-cols-5)', () => {
 		expect(HANDY_ZIELE).toHaveLength(5);
+	});
+});
+
+describe('Navigation je Rolle (0.16.0)', () => {
+	it('Bon-Scanner: nur Scannen und Meine Bons', () => {
+		expect(seitenFuer('bon_scanner').map((s) => [s.id, s.titel])).toEqual([
+			['scannen', 'Scannen'],
+			['bons', 'Meine Bons']
+		]);
+		expect(handyZieleFuer('bon_scanner')).toEqual(['kamera', 'datei', 'bons']);
+	});
+
+	it('alle anderen Rollen: alles wie bisher', () => {
+		for (const rolle of ['besitzer', 'verwalter', 'mitglied', null] as const) {
+			expect(seitenFuer(rolle)).toEqual(SEITEN);
+			expect(handyZieleFuer(rolle)).toEqual(HANDY_ZIELE);
+		}
 	});
 });

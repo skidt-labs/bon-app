@@ -12,5 +12,5 @@
 
 <Seite titel="Bons" {untertitel} haushalt={data.haushalt} nutzer={data.user?.displayName ?? null}>
 	<Filterleiste filter={data.filter} zaehler={data.zaehler} mitMonat={true} hinweise={data.hinweise} />
-	<BonListe bons={data.bons} leerText="Keine Bons mit diesem Filter." />
+	<BonListe bons={data.bons} leerText="Keine Bons mit diesem Filter." nurAnsehen={data.nurAnsehen} />
 </Seite>

@@ -9,6 +9,8 @@
 	import { GRUND_TEXT, type UnsicherGrund } from './unsicher';
 	import { IMMER_NEGATIV, mitVorzeichen } from '$lib/bons/zeilenarten';
 	import type { OcrZeileKurz } from '$lib/server/ocr/anbieter';
+	import { abgeschickt } from './zuordnung';
+	import FuerAuswahl from './FuerAuswahl.svelte';
 
 	let {
 		zeilen = $bindable(),
@@ -26,7 +28,10 @@
 		onuebernehmen,
 		onwort,
 		onvorher = () => {},
-		onmengeUebernehmen
+		onmengeUebernehmen,
+		nurKategorie = false,
+		zuordnen = null,
+		hinweise = []
 	}: {
 		zeilen: EditorZeile[];
 		/** Zeilennummern, deren Betragsfeld gerade unlesbar ist — der Aufrufer sperrt damit
@@ -52,6 +57,16 @@
 		onvorher?: (beschreibung: string) => void;
 		/** Menge, Einheit und Einzelpreis aus der Mengenzeile im Bild (mengenzeilen.ts). */
 		onmengeUebernehmen: (index: number, a: MengenAngabe) => void;
+		/**
+		 * R2a Ziel-Bon: nur die Kategorie ist aenderbar — Preis, Text, Menge stammen vom Kassenzettel
+		 * des Absenders (Sperre auch in korrekturen.ts). Die uebrigen Felder sperrt ein fieldset,
+		 * Verschieben/Einfuegen/Loeschen fallen weg.
+		 */
+		nurKategorie?: boolean;
+		/** R2a Absender: „für“-Auswahl und Markieren an Artikelzeilen; null = keine Verbindung/kein Recht. */
+		zuordnen?: { optionen: { id: string; name: string }[] } | null;
+		/** R2a: je Zeile (Index) „an Zentrale abgeschickt“, „geht mit Zeile 4 an …“ (zuordnung.ts). */
+		hinweise?: (string | null)[];
 	} = $props();
 
 	/**
@@ -129,6 +144,9 @@
 		{@const menge = mengeImBild(zeile)}
 		{@const gruende = unsicher[i] ?? []}
 		{@const vorschlag = textVorschlaege[i] ?? null}
+		<!-- R2a: abgeschickte Zeilen sind wie im Ziel nur in der Kategorie aenderbar (korrekturen.ts). -->
+		{@const fest = nurKategorie || abgeschickt(zeile)}
+		{@const waehlbar = zuordnen !== null && zeile.lineType === 'article' && !abgeschickt(zeile)}
 		<!-- Nur Gruende ohne eigenen Hinweis darunter; Rechnung, Wort und „Im Bild steht“ sagen es selbst. -->
 		{@const stumm = gruende.filter((g) => g === 'schwer_lesbar' || g === 'ohne_bildzeile' || (g === 'preis_nicht_am_rand' && imBild === undefined))}
 		<!-- Ein Klick irgendwo waehlt die Position; onfocusin tut dasselbe fuer die
@@ -151,6 +169,15 @@
 		>
 			<!-- Erste Zeile: was es ist und was es gekostet hat -->
 			<div class="flex items-center gap-2">
+				{#if zuordnen !== null}
+					<!-- Markieren fuer „Markierte zuordnen“; die Spalte steht auch bei Nicht-Artikeln, damit alles fluchtet. -->
+					<span class="grid w-5 shrink-0 place-items-center">
+						{#if waehlbar}
+							<input type="checkbox" bind:checked={zeile.markiert} class="h-4 w-4 accent-tuerkis" aria-label="Zeile {zeile.lineNo} markieren" />
+						{/if}
+					</span>
+				{/if}
+				<fieldset disabled={fest} class="contents">
 				<span class="w-6 shrink-0 text-right text-[12px] text-leise tabular-nums">{zeile.lineNo}</span>
 				<select
 					bind:value={zeile.lineType}
@@ -173,10 +200,12 @@
 					ariaLabel="Gesamtbetrag der Zeile {zeile.lineNo}"
 					class="w-24 shrink-0 px-2 py-1 text-[13px] font-bold"
 				/>
+				</fieldset>
 			</div>
 
 			<!-- Zweite Zeile: wie er zustande kommt, und die Handgriffe -->
 			<div class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1.5 pl-8 text-[12px] text-gedaempft">
+				<fieldset disabled={fest} class="contents">
 				<input
 					bind:value={zeilen[i].quantity}
 					onblur={() => leerIstNull(i, 'quantity')}
@@ -201,6 +230,7 @@
 					class="w-20 px-1.5 py-0.5"
 				/>
 				<span aria-hidden="true">€</span>
+				</fieldset>
 
 				<select
 					bind:value={zeile.categoryId}
@@ -213,18 +243,24 @@
 					{/each}
 				</select>
 
+				{#if waehlbar && zuordnen}
+					<FuerAuswahl bind:wert={zeilen[i].fuer} optionen={zuordnen.optionen} label="Für wen ist Zeile {zeile.lineNo}?" />
+				{/if}
+
 				{#if istGeld && zeile.lineType !== 'article'}
 					<label class="flex items-center gap-1">
 						gehört zu
 						<input
 							type="number"
 							min="1"
+							disabled={fest}
 							bind:value={zeile.appliesToLine}
 							class="w-12 rounded border border-linie bg-papier px-1 tabular-nums"
 						/>
 					</label>
 				{/if}
 
+				{#if !nurKategorie}
 				<span class="ml-auto flex shrink-0 items-center gap-0.5">
 					<button
 						type="button"
@@ -249,6 +285,7 @@
 						aria-label="Zeile unter {zeile.lineNo} einfügen"
 						onclick={() => oneinfuegen(i)}>+</button
 					>
+					{#if !fest}
 					<button
 						type="button"
 						class="grid h-6 w-6 place-items-center rounded font-bold text-rot-dunkel"
@@ -256,11 +293,16 @@
 						aria-label="Zeile {zeile.lineNo} löschen"
 						onclick={() => onloeschen(i)}>×</button
 					>
+					{/if}
 				</span>
+				{/if}
 			</div>
 
+			{#if hinweise[i]}
+				<p class="mt-1.5 pl-8 text-[11.5px] font-bold text-tuerkis-dunkel">{hinweise[i]}</p>
+			{/if}
 			<!-- Weitere Zeilen nur, wenn es etwas zu sagen gibt -->
-			{#if rechnung}
+			{#if rechnung && !fest}
 				<!-- Die Rechenprobe SPERRT NICHT (Entscheidung vom 17.09.2026): es gibt echte
 				     Bons, bei denen die Rechnung wegen Rabatt oder Rundung nicht aufgeht.
 				     Angeboten wird das Leeren, nicht das Ausrechnen — druckt der Bon keinen
@@ -285,7 +327,7 @@
 					unsicher: {stumm.map((g) => GRUND_TEXT[g]).join(' · ')}
 				</p>
 			{/if}
-			{#if zeile.geratenAus}
+			{#if zeile.geratenAus && !fest}
 				<p class="mt-1.5 flex flex-wrap items-center gap-2 pl-8 text-[11.5px] font-bold text-bernstein">
 					geraten aus „{zeile.geratenAus}“
 					<button
@@ -295,7 +337,7 @@
 					>
 				</p>
 			{/if}
-			{#if vorschlag}
+			{#if vorschlag && !fest}
 				<p class="mt-1.5 flex flex-wrap items-center gap-2 pl-8 text-[11.5px] font-bold text-bernstein">
 					Meinst du „{vorschlag.text}“?
 					<button
@@ -305,7 +347,7 @@
 					>
 				</p>
 			{/if}
-			{#if menge}
+			{#if menge && !fest}
 				<p class="mt-1.5 flex flex-wrap items-center gap-2 pl-8 text-[11.5px] font-bold text-bernstein">
 					Im Bild {WO[menge.richtung]} steht {mengeText(menge)}
 					<button
@@ -321,6 +363,7 @@
 				<p class="mt-1.5 flex flex-wrap items-center gap-2 pl-8 text-[11.5px] font-bold text-rot-dunkel">
 					<Symbol name="links" size={13} />
 					Im Bild steht {formatCents(imBild)} — gelesen wurde {formatCents(zeile.totalPriceCents)}
+					{#if !fest}
 					<button
 						type="button"
 						class="rounded-md bg-tuerkis px-2 py-0.5 font-extrabold text-white"
@@ -328,6 +371,7 @@
 					>
 						{formatCents(imBild)} übernehmen
 					</button>
+					{/if}
 				</p>
 			{/if}
 			{#if ocrZeilen && zeile.ocrZeile !== null}

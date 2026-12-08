@@ -1,12 +1,14 @@
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '$lib/server/db';
-import { receipts, receiptItems } from '$lib/server/db/schema';
+import { receipts, receiptItems, zuordnungen } from '$lib/server/db/schema';
 import { ZEILENARTEN, mitVorzeichen } from '$lib/bons/zeilenarten';
 import { haendlerAufloesen } from '$lib/server/merchants';
 import { lerneAusKorrektur } from '$lib/server/kategorien/lernen';
 import { parseBonZeit } from '$lib/server/zeit';
 import { DOPPEL_GRUND, originalFuerNeuenBon } from '$lib/server/bons/doppelt';
+import type { Zugriffskontext } from '$lib/server/zugriff/kontext';
+import { vormerkungenPruefen, zuordnungenAbschicken, laufendeZeilen, type AbschickErgebnis } from '$lib/server/zuordnung/senden';
 
 /**
  * Der Vertrag, mit dem ein Mensch einen Bon korrigiert. Zwei Endpunkte teilen ihn:
@@ -48,7 +50,12 @@ export const korrekturenSchema = z.object({
 			totalPriceCents: CENT,
 			vatClass: z.string().max(10).nullable(),
 			appliesToLine: z.int().min(1).max(999).nullable(),
-			categoryId: z.uuid().nullable()
+			categoryId: z.uuid().nullable(),
+			/**
+			 * R2a: fuer welchen verbundenen Haushalt diese Artikelzeile vorgemerkt ist — null = fuer
+			 * uns. Fehlt das Feld (aeltere Seite), gilt null. Abgeschickt wird beim Bestaetigen.
+			 */
+			fuer: z.uuid().nullable().default(null)
 		})
 		/**
 		 * Rabatt und Pfandrueckgabe sind immer negativ — der Server erzwingt das, auch wenn
@@ -111,6 +118,12 @@ export function pruefeKorrekturen(k: Korrekturen): { ok: true } | { ok: false; g
 	}
 
 	for (const i of k.items) {
+		if (i.fuer !== null && i.lineType !== 'article') {
+			return { ok: false, grund: `Zeile ${i.lineNo}: nur Artikel lassen sich einem anderen Haushalt zuordnen.` };
+		}
+	}
+
+	for (const i of k.items) {
 		if (i.appliesToLine === null) continue;
 		if (i.appliesToLine === i.lineNo) {
 			return { ok: false, grund: `Zeile ${i.lineNo} bezieht sich auf sich selbst.` };
@@ -133,17 +146,23 @@ type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
  * ist der Status, den die Auswertungen als Wahrheit lesen. Deshalb wirft die Anwendung,
  * und der Endpunkt macht daraus ein 409 mit der Bitte, die Seite neu zu laden.
  */
-/** Eine Zeile, deren Kategorie ein Mensch gesetzt hat — Futter fuer das Lerngedaechtnis. */
-export type Gelerntes = { rawText: string; categoryId: string };
+/**
+ * Eine Zeile, deren Kategorie ein Mensch gesetzt (`korrektur`) oder unveraendert bestaetigt
+ * (`bestaetigt`) hat — Futter fuer das Lerngedaechtnis. Nur eine Korrektur ueberschreibt eine
+ * vorhandene Regel (Erkennung optimieren, 0.18.0).
+ */
+export type Gelerntes = { rawText: string; categoryId: string; art: 'korrektur' | 'bestaetigt' };
 
 export class KorrekturVerfehlt extends Error {
 	/**
 	 * `zeilen`: die gesendeten Zeilen passen nicht zum Bestand — „Meine Fassung speichern“
 	 * hilft. `status`: der Bon hat inzwischen einen anderen Status — da hilft nur Neuladen.
+	 * `ziel` (R2a): ein Bon von einem anderen Haushalt — nur die Kategorie ist aenderbar.
+	 * `abgeschickt` (R2a): eine Zeile ist an einen anderen Haushalt abgeschickt — erst zuruecknehmen.
 	 */
 	constructor(
 		grund: string,
-		readonly art: 'zeilen' | 'status' = 'zeilen'
+		readonly art: 'zeilen' | 'status' | 'ziel' | 'abgeschickt' = 'zeilen'
 	) {
 		super(grund);
 		this.name = 'KorrekturVerfehlt';
@@ -163,6 +182,9 @@ type Bestand = Pick<
 	| 'vatClass'
 	| 'categoryId'
 	| 'corrected'
+	| 'fuerHouseholdId'
+	| 'appliesToLine'
+	| 'zuordnungId'
 >;
 
 /**
@@ -172,7 +194,7 @@ type Bestand = Pick<
  * Feld fuer Feld gegen den Bestand; `appliesToLine` zaehlt nicht, weil ein Bezug am
  * Betrag der Zeile nichts aendert.
  */
-export function hatSichGeaendert(alt: Omit<Bestand, 'id' | 'corrected'>, neu: Korrekturen['items'][number]): boolean {
+export function hatSichGeaendert(alt: Omit<Bestand, 'id' | 'corrected' | 'fuerHouseholdId' | 'appliesToLine' | 'zuordnungId'>, neu: Korrekturen['items'][number]): boolean {
 	return (
 		alt.lineNo !== neu.lineNo ||
 		alt.rawText !== neu.rawText ||
@@ -184,6 +206,89 @@ export function hatSichGeaendert(alt: Omit<Bestand, 'id' | 'corrected'>, neu: Ko
 		alt.vatClass !== neu.vatClass ||
 		alt.categoryId !== neu.categoryId
 	);
+}
+
+/** R2a: die Meldung, wenn an einem Ziel-Bon mehr als die Kategorie geaendert werden soll. */
+export const ZIEL_GESPERRT = 'Dieser Bon kam von einem anderen Haushalt: nur die Kategorien lassen sich ändern.';
+
+type Kopf = Pick<typeof receipts.$inferSelect, 'merchantNameRaw' | 'purchasedAt' | 'totalGrossCents' | 'paymentMethod'>;
+
+const textGleich = (a: string | null | undefined, b: string | null | undefined) => (a ?? '').trim() === (b ?? '').trim();
+/** Minutengenau: die Seite schickt die Kaufzeit womoeglich ohne Sekunden zurueck. */
+const minute = (d: Date | null | undefined) => (d ? Math.floor(d.getTime() / 60_000) : null);
+
+/**
+ * R2a: ein Ziel-Bon (aus Positionen eines anderen Haushalts) ist bis auf die Kategorie
+ * gesperrt — Preis, Text, Menge, Art, Bezuege und der Kopf stammen vom Kassenzettel des
+ * Absenders (Entwurf, „Eingang“). Keine neuen, keine geloeschten Zeilen, kein „privat“, kein
+ * Ueberschreiben; im Eingang (noch nicht angenommen) gar nichts. Wirft KorrekturVerfehlt('ziel').
+ */
+function zielSperrenPruefen(k: Korrekturen, bestand: Bestand[], kopf: Kopf, ausStatus: string): void {
+	// Der Grund geht nur ins Protokoll (ablehnung.ts); die Seite bekommt ZIEL_GESPERRT.
+	const verfehlt = (grund: string): never => {
+		throw new KorrekturVerfehlt(`Ziel-Bon gesperrt: ${grund}`, 'ziel');
+	};
+	if (ausStatus !== 'confirmed') verfehlt('status');
+	if (k.ueberschreiben || k.geloescht.length > 0 || k.receipt.privatBehalten) verfehlt('art');
+	if (
+		!textGleich(k.receipt.merchantNameRaw, kopf.merchantNameRaw) ||
+		k.receipt.totalGrossCents !== kopf.totalGrossCents ||
+		!textGleich(k.receipt.paymentMethod, kopf.paymentMethod) ||
+		minute(parseBonZeit(k.receipt.purchasedAt)) !== minute(kopf.purchasedAt)
+	) {
+		verfehlt('kopf');
+	}
+	const nachId = new Map(bestand.map((z) => [z.id, z]));
+	for (const i of k.items) {
+		const alt = i.id === null ? undefined : nachId.get(i.id);
+		if (
+			!alt ||
+			alt.lineNo !== i.lineNo ||
+			alt.rawText !== i.rawText ||
+			alt.lineType !== i.lineType ||
+			alt.quantity !== i.quantity ||
+			alt.unit !== i.unit ||
+			alt.unitPriceCents !== i.unitPriceCents ||
+			alt.totalPriceCents !== i.totalPriceCents ||
+			alt.vatClass !== i.vatClass ||
+			alt.appliesToLine !== i.appliesToLine
+		) {
+			verfehlt('zeile');
+		}
+	}
+}
+
+/**
+ * R2a: abgeschickte Zeilen (an einen anderen Haushalt) bleiben, wie sie abgeschickt wurden —
+ * Preis, Text, Menge, Art, Bezug; geloescht werden duerfen sie nicht. Die Kategorie darf sich
+ * aendern, die Zeilennummer auch (eine neue Zeile davor). Der Bezug wird deshalb ueber die Zeile
+ * verglichen, auf die er zeigt, nicht ueber ihre Nummer. Wirft KorrekturVerfehlt('abgeschickt').
+ */
+function abgeschickteUnveraendert(k: Korrekturen, bestandNachId: Map<string, Bestand>, abgeschickt: Set<string>): void {
+	const verfehlt = (grund: string): never => {
+		throw new KorrekturVerfehlt(`abgeschickte Zeile: ${grund}`, 'abgeschickt');
+	};
+	for (const id of k.geloescht) if (abgeschickt.has(id)) verfehlt('geloescht');
+	const altNachNummer = new Map([...bestandNachId.values()].map((z) => [z.lineNo, z.id]));
+	const neuNachNummer = new Map(k.items.map((i) => [i.lineNo, i.id]));
+	for (const i of k.items) {
+		if (i.id === null || !abgeschickt.has(i.id)) continue;
+		const alt = bestandNachId.get(i.id)!;
+		const bezugAlt = alt.appliesToLine === null ? null : (altNachNummer.get(alt.appliesToLine) ?? null);
+		const bezugNeu = i.appliesToLine === null ? null : (neuNachNummer.get(i.appliesToLine) ?? null);
+		if (
+			alt.rawText !== i.rawText ||
+			alt.lineType !== i.lineType ||
+			alt.quantity !== i.quantity ||
+			alt.unit !== i.unit ||
+			alt.unitPriceCents !== i.unitPriceCents ||
+			alt.totalPriceCents !== i.totalPriceCents ||
+			alt.vatClass !== i.vatClass ||
+			bezugAlt !== bezugNeu
+		) {
+			verfehlt(`Zeile ${alt.lineNo}`);
+		}
+	}
 }
 
 /**
@@ -223,8 +328,15 @@ export async function korrekturenAnwenden(
 		ausStatus: (typeof receipts.$inferSelect)['status'];
 		/** Vermutetes Original (originalBeimEintragen). Gesetzt: Doppel-Hinweis statt Bestaetigung. */
 		doppelVon?: string | null;
-		/** Bei `ueberschreiben`: wie viele Zeilen neu angelegt und wie viele geloescht wurden — fuers Protokoll. */
-		beimUeberschreiben?: (z: { neu: number; geloescht: number }) => void;
+		/**
+		 * Bei `ueberschreiben`: wie viele Zeilen neu angelegt und wie viele geloescht wurden — fuers
+		 * Protokoll; R2a: und wie viele Vormerkungen dabei wegfielen (Hinweis der Seite).
+		 */
+		beimUeberschreiben?: (z: { neu: number; geloescht: number; vormerkungen: number }) => void;
+		/** R2a: wer korrigiert — entscheidet, ob Positionen zugeordnet werden duerfen (`zuordnen`). */
+		k: Zugriffskontext;
+		/** R2a: wurde abgeschickt (Bon ist danach bestaetigt), bekommt der Aufrufer das Ergebnis. */
+		beimAbschicken?: (e: AbschickErgebnis) => void;
 	}
 ): Promise<Gelerntes[]> {
 	/**
@@ -235,6 +347,44 @@ export async function korrekturenAnwenden(
 	 * nach einem Fehler.
 	 */
 	const gelernt: Gelerntes[] = [];
+	let vormerkungenWeg = 0;
+	const kopfAbfrage = () =>
+		tx
+			.select({
+				uploadedBy: receipts.uploadedBy,
+				zuordnungId: receipts.zuordnungId,
+				merchantNameRaw: receipts.merchantNameRaw,
+				purchasedAt: receipts.purchasedAt,
+				totalGrossCents: receipts.totalGrossCents,
+				paymentMethod: receipts.paymentMethod
+			})
+			.from(receipts)
+			.where(eq(receipts.id, receiptId));
+	let [kopf] = await kopfAbfrage();
+	if (!kopf) throw new KorrekturVerfehlt('Der Bon ist zwischen Laden und Speichern verschwunden.', 'status');
+	/*
+	 * R2a (Abschlusspruefung I2): einen Quell-Bon sperren, BEVOR Bestand und abgeschickte Zeilen
+	 * gelesen werden. Sonst las ein zweites Fenster den alten Bestand, wartete nur an der Zeile und
+	 * schrieb danach einen Preis an eine eben abgeschickte Zeile. Ein Ziel-Bon nicht hier: dort
+	 * sperrt zuerst die Zuordnung (unten) — dieselbe Reihenfolge wie annehmen/zuruecknehmen, sonst
+	 * drohte ein Deadlock. `zuordnung_id` eines Bons aendert sich nie, die Weiche ist stabil.
+	 */
+	if (kopf.zuordnungId === null) {
+		[kopf] = await kopfAbfrage().for('update');
+		if (!kopf) throw new KorrekturVerfehlt('Der Bon ist zwischen Laden und Speichern verschwunden.', 'status');
+	}
+	/**
+	 * R2a: Ziel-Bon? Dann die Zuordnung sperren, BEVOR der Bestand gelesen wird — dieselbe Zeile
+	 * sperren annehmen und zuruecknehmen (eingang.ts). Wer zuerst kommt, gewinnt: hat der Absender
+	 * eben zurueckgenommen, ist die Zuordnung nicht mehr laufend und hier geht nichts mehr.
+	 */
+	const zielZuordnung = kopf.zuordnungId ?? null;
+	if (zielZuordnung !== null) {
+		const [z] = await tx.select({ status: zuordnungen.status }).from(zuordnungen).where(eq(zuordnungen.id, zielZuordnung)).for('update');
+		if (!z || (z.status !== 'offen' && z.status !== 'angenommen')) {
+			throw new KorrekturVerfehlt('Der Bon hat sich zwischen Laden und Speichern geändert.', 'status');
+		}
+	}
 	const bestand: Bestand[] = await tx
 		.select({
 			id: receiptItems.id,
@@ -247,7 +397,10 @@ export async function korrekturenAnwenden(
 			totalPriceCents: receiptItems.totalPriceCents,
 			vatClass: receiptItems.vatClass,
 			categoryId: receiptItems.categoryId,
-			corrected: receiptItems.corrected
+			corrected: receiptItems.corrected,
+			fuerHouseholdId: receiptItems.fuerHouseholdId,
+			appliesToLine: receiptItems.appliesToLine,
+			zuordnungId: receiptItems.zuordnungId
 		})
 		.from(receiptItems)
 		.where(eq(receiptItems.receiptId, receiptId));
@@ -259,7 +412,20 @@ export async function korrekturenAnwenden(
 	 */
 	const ausVeraltet = new Set<object>();
 
+	/**
+	 * R2a: Zeilen an einer laufenden Zuordnung (abgeschickt). Nur nachgesehen, wenn eine Zeile
+	 * ueberhaupt eine Zuordnung traegt — die meisten Bons haben keine.
+	 */
+	const abgeschickt = bestand.some((z) => z.zuordnungId) ? await laufendeZeilen(tx, receiptId) : new Set<string>();
+
 	if (k.ueberschreiben) {
+		// R2a: „Meine Fassung“ schreibt Zeilen neu — nie, solange welche abgeschickt sind. Vorgemerkte
+		// fallen weg (beide Seiten: im Bestand und in der Fassung der Seite), und das wird gemeldet.
+		if (abgeschickt.size > 0) throw new KorrekturVerfehlt('ueberschreiben mit abgeschickten Zeilen', 'abgeschickt');
+		const vorgemerkt = new Set(bestand.filter((z) => z.fuerHouseholdId).map((z) => z.id));
+		const vormerkungen = vorgemerkt.size + k.items.filter((i) => i.fuer !== null && (i.id === null || !vorgemerkt.has(i.id))).length;
+		k = { ...k, items: k.items.map((i) => (i.fuer === null ? i : { ...i, fuer: null })) };
+		vormerkungenWeg = vormerkungen;
 		// Die Fassung der Seite gilt: unbekannte Ids werden neue Zeilen, nicht erwaehnte
 		// Bestandszeilen fallen weg, „geaendert und geloescht“ gilt als geaendert. Der Status
 		// bleibt unten hart geprueft — ein inzwischen bestaetigter Bon wird nie ueberschrieben.
@@ -271,7 +437,7 @@ export async function korrekturenAnwenden(
 		});
 		const bleibt = new Set(items.flatMap((i) => (i.id === null ? [] : [i.id])));
 		const weg = bestand.filter((z) => !bleibt.has(z.id)).map((z) => z.id);
-		opts.beimUeberschreiben?.({ neu: items.filter((i) => i.id === null).length, geloescht: weg.length });
+		opts.beimUeberschreiben?.({ neu: items.filter((i) => i.id === null).length, geloescht: weg.length, vormerkungen: vormerkungenWeg });
 		k = { ...k, items, geloescht: weg };
 	}
 
@@ -292,6 +458,13 @@ export async function korrekturenAnwenden(
 			throw new KorrekturVerfehlt(`Die Zeile ${z.lineNo} des Bons fehlt in den Korrekturen — weder geändert noch gelöscht.`);
 		}
 	}
+	if (abgeschickt.size > 0) abgeschickteUnveraendert(k, bestandNachId, abgeschickt);
+
+	// R2a: Vormerkungen pruefen, BEVOR etwas geschrieben wird (wirft ZuordnungAbgewiesen).
+	const fuerJeZeile = await vormerkungenPruefen(tx, opts.k, receiptId, k.items, new Map(bestand.map((z) => [z.id, z.fuerHouseholdId])));
+	// R2a: Ziel-Bon — nur die Kategorie. Nach den Vormerkungen, damit „weiterreichen“ seine
+	// eigene, genauere Meldung bekommt (KEINE_KETTEN).
+	if (zielZuordnung !== null) zielSperrenPruefen(k, bestand, kopf, opts.ausStatus);
 
 	if (k.geloescht.length > 0) {
 		await tx
@@ -315,13 +488,14 @@ export async function korrekturenAnwenden(
 			unitPriceCents: i.unitPriceCents,
 			totalPriceCents: i.totalPriceCents,
 			vatClass: i.vatClass,
-			categoryId: i.categoryId
+			categoryId: i.categoryId,
+			fuerHouseholdId: fuerJeZeile.get(i.lineNo) ?? null
 		};
 		if (i.id === null) {
 			// Eine von Hand angelegte Zeile traegt ihre Kategorie von Hand — eine aus einer
 			// veralteten Id neu angelegte nicht unbedingt (ausVeraltet).
 			const vonHand = i.categoryId !== null && !ausVeraltet.has(i);
-			if (vonHand) gelernt.push({ rawText: i.rawText, categoryId: i.categoryId! });
+			if (vonHand) gelernt.push({ rawText: i.rawText, categoryId: i.categoryId!, art: 'korrektur' });
 			await tx.insert(receiptItems).values({
 				receiptId,
 				...werte,
@@ -337,7 +511,11 @@ export async function korrekturenAnwenden(
 		// und der Schutz davor, dass ein Nachlauf sie ueberschreibt.
 		const kategorieGeaendert = alt.categoryId !== i.categoryId;
 		if (kategorieGeaendert && i.categoryId !== null) {
-			gelernt.push({ rawText: i.rawText, categoryId: i.categoryId });
+			gelernt.push({ rawText: i.rawText, categoryId: i.categoryId, art: 'korrektur' });
+		} else if (opts.bestaetigen && i.categoryId !== null && i.lineType === 'article') {
+			// Wer bestaetigt, sagt auch: diese Kategorie stimmt. Das ergaenzt eine fehlende Regel
+			// (meist vom Modell geraten), ueberschreibt aber keine (lerneAusKorrektur).
+			gelernt.push({ rawText: i.rawText, categoryId: i.categoryId, art: 'bestaetigt' });
 		}
 		const getroffen = await tx
 			.update(receiptItems)
@@ -362,18 +540,27 @@ export async function korrekturenAnwenden(
 			.where(and(eq(receiptItems.receiptId, receiptId), eq(receiptItems.lineNo, i.lineNo)));
 	}
 
-	const merchantId = await haendlerAufloesen(k.receipt.merchantNameRaw, tx);
+	// Ein Ziel-Bon behaelt seinen Kopf (vom Absender); gesperrt ist er oben schon.
+	const merchantId = zielZuordnung === null ? await haendlerAufloesen(k.receipt.merchantNameRaw, tx) : null;
 	// Ein von Hand eingetragener, vorher fehlgeschlagener Bon: beim Bestaetigen bestaetigt,
 	// beim blossen Speichern ein Bon in Pruefung. Der alte Fehlergrund stimmt dann nicht mehr.
 	const ausFehlschlag = opts.ausStatus === 'failed';
+	// R2a: ueber „privat“ eines Ziel-Bons entscheidet niemand — er ist immer geteilt.
+	const istHochlader = kopf.uploadedBy === opts.userId && zielZuordnung === null;
+	const neueKaufzeit = parseBonZeit(k.receipt.purchasedAt);
 	const kopfGetroffen = await tx
 		.update(receipts)
 		.set({
-			merchantId,
-			merchantNameRaw: k.receipt.merchantNameRaw,
-			purchasedAt: parseBonZeit(k.receipt.purchasedAt),
-			totalGrossCents: k.receipt.totalGrossCents,
-			paymentMethod: k.receipt.paymentMethod,
+			...(zielZuordnung === null
+				? {
+						merchantId,
+						merchantNameRaw: k.receipt.merchantNameRaw,
+						purchasedAt: neueKaufzeit,
+						totalGrossCents: k.receipt.totalGrossCents,
+						paymentMethod: k.receipt.paymentMethod
+					}
+				: // Ziel-Bon: am Kopf aendert sich nichts; das Update bleibt als Statuswaechter (WHERE unten).
+					{ status: opts.ausStatus }),
 			...(opts.bestaetigen
 				? { status: 'confirmed' as const, confirmedAt: new Date(), confirmedBy: opts.userId }
 				: ausFehlschlag
@@ -390,36 +577,69 @@ export async function korrekturenAnwenden(
 				: {}),
 			...(opts.doppelVon ? { vermutetesOriginalId: opts.doppelVon, needsReviewReason: [DOPPEL_GRUND] } : {}),
 			/**
-			 * Die Sichtbarkeit folgt dem Schalter — aber nur in zwei Faellen:
+			 * Sichtbarkeit und Vorsatz (0.16.0): beides entscheidet NUR, wer den Bon hochgeladen
+			 * hat — bei jedem Speichern, nicht erst beim Bestaetigen. Neue Bons sind von Anfang an
+			 * geteilt; ein schon geteilter ungepruefter Bon muss sich sofort zurueckholen lassen,
+			 * nicht erst nach dem Bestaetigen. Ein anderer Pruefer aendert daran nichts — auch
+			 * nicht mit gesetztem Haken: ueber das Private eines anderen entscheidet niemand.
 			 *
-			 * 1. beim Bestaetigen. Das ist der Moment, in dem ein Mensch den Bon gesehen
-			 *    hat; vorher waere Teilen eine Behauptung ueber etwas Ungeprueftes.
-			 * 2. beim erneuten Speichern eines bereits bestaetigten Bons. Sonst koennte
-			 *    man einen Bon nicht nachtraeglich privat stellen, wenn einem erst
-			 *    hinterher auffaellt, was darauf steht.
-			 *
-			 * Beim blossen Zwischenspeichern eines ungeprueften Bons bleibt sie
-			 * unberuehrt: er ist dann ohnehin 'privat', und ein 'geteilt' hier wuerde
-			 * genau die Regel aushebeln, fuer die es die Spalte gibt.
+			 * `privatGewuenscht` bleibt als Vorsatz mitgeschrieben (Befund R22): ohne ihn stuende
+			 * der Schalter beim Wiederoeffnen falsch.
 			 */
-			...(opts.bestaetigen || opts.warBestaetigt
-				? { sichtbarkeit: k.receipt.privatBehalten ? ('privat' as const) : ('geteilt' as const) }
-				: {}),
-			/**
-			 * Der VORSATZ wird immer mitgeschrieben, auch beim blossen Zwischenspeichern.
-			 *
-			 * Sonst ging er beim Klick auf „Spaeter" verloren: der Bon blieb zwar privat
-			 * (das ist er als ungepruefter ohnehin), aber die Entscheidung war weg, der
-			 * Schalter stand beim Wiederoeffnen wieder aus, und das naechste Bestaetigen
-			 * teilte den Bon (Befund R22). `sichtbarkeit` sagt, was jetzt gilt; diese
-			 * Spalte sagt, was beim Bestaetigen gelten soll.
-			 */
-			privatGewuenscht: k.receipt.privatBehalten
+			...(istHochlader
+				? {
+						sichtbarkeit: k.receipt.privatBehalten ? ('privat' as const) : ('geteilt' as const),
+						privatGewuenscht: k.receipt.privatBehalten
+					}
+				: {})
 		})
 		.where(and(eq(receipts.id, receiptId), eq(receipts.status, opts.ausStatus)))
 		.returning({ id: receipts.id });
 	if (kopfGetroffen.length !== 1) {
 		throw new KorrekturVerfehlt('Der Bon hat sich zwischen Laden und Speichern geändert.', 'status');
+	}
+
+	if (zielZuordnung !== null) {
+		// R2a: eine geaenderte Kategorie ist „angefasst“ — ab dann kann der Absender nicht mehr
+		// zuruecknehmen (Entwurf, „Zurücknehmen“). Die Zeile ist oben schon gesperrt.
+		const kategorieGeaendert = k.items.some((i) => i.id !== null && bestandNachId.get(i.id)?.categoryId !== i.categoryId);
+		if (kategorieGeaendert) {
+			await tx
+				.update(zuordnungen)
+				.set({ angefasstAm: sql`coalesce(${zuordnungen.angefasstAm}, now())` })
+				.where(eq(zuordnungen.id, zielZuordnung));
+		}
+	} else if (!textGleich(k.receipt.merchantNameRaw, kopf.merchantNameRaw) || neueKaufzeit?.getTime() !== kopf.purchasedAt?.getTime()) {
+		// R2a: Geschaeft und Kaufzeit gehen an die Ziel-Bons, die noch an diesem Bon haengen
+		// (laufend, nicht eigenstaendig) — sonst stuende der Ziel-Bon womoeglich im falschen Monat.
+		await tx
+			.update(receipts)
+			.set({ merchantId, merchantNameRaw: k.receipt.merchantNameRaw, purchasedAt: neueKaufzeit })
+			.where(
+				inArray(
+					receipts.id,
+					tx
+						.select({ id: sql<string>`${zuordnungen.zielReceiptId}` })
+						.from(zuordnungen)
+						.where(
+							and(
+								eq(zuordnungen.quelleReceiptId, receiptId),
+								inArray(zuordnungen.status, ['offen', 'angenommen']),
+								isNull(zuordnungen.eigenstaendigAm)
+							)
+						)
+				)
+			);
+	}
+
+	// R2a: ist der Bon danach bestaetigt (Bestaetigen oder Speichern eines bestaetigten), gehen
+	// die Vormerkungen in derselben Transaktion raus. Vorgemerkt ist genau, was eben geschrieben
+	// wurde (fuerJeZeile) — ohne Vormerkung kein Abschicken.
+	const vorgemerkt = [...fuerJeZeile.values()].some((f) => f !== null);
+	if (vorgemerkt && (opts.bestaetigen || opts.ausStatus === 'confirmed')) {
+		// Erst abschicken, dann melden: `f?.(await …)` liesse ohne Rueckmeldung das Abschicken aus.
+		const ergebnis = await zuordnungenAbschicken(tx, receiptId, opts.userId);
+		opts.beimAbschicken?.(ergebnis);
 	}
 
 	return gelernt;
@@ -489,7 +709,8 @@ export async function lernenNachtragen(receiptId: string, gelernt: Gelerntes[]) 
 			householdId: bon.householdId,
 			merchantId: bon.merchantId,
 			rawText: g.rawText,
-			categoryId: g.categoryId
+			categoryId: g.categoryId,
+			ueberschreiben: g.art === 'korrektur'
 		});
 	}
 }

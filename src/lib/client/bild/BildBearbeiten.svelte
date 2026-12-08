@@ -8,6 +8,7 @@
 	import { defaultQuad, clampQuad, zugErlaubt, type Quad } from '$lib/client/crop';
 	import { gedrehtZeichnen, erkenne, ausschneiden, ausschnittLeinwand } from './leinwand';
 	import { randHinweis, type Rand } from './rand';
+	import { grauAus, helligkeit, schaerfe, gueteHinweis, messStufen, GUETE_TEXT, type GueteHinweis } from './guete';
 
 	let {
 		bild,
@@ -15,7 +16,8 @@
 		beschaeftigt = false,
 		rechnet = $bindable(false),
 		onfertig,
-		onabbrechen
+		onabbrechen,
+		guetePruefen = false
 	}: {
 		bild: HTMLImageElement;
 		hauptText: string;
@@ -24,7 +26,60 @@
 		rechnet?: boolean;
 		onfertig: (blob: Blob) => void | Promise<void>;
 		onabbrechen: () => void;
+		/** Helligkeit und Schaerfe pruefen (nur beim Scannen, 0.14.0) — ein Hinweis, keine Sperre. */
+		guetePruefen?: boolean;
 	} = $props();
+
+	/**
+	 * Gemessen wird das innere Rechteck der vier Ecken: der Bon selbst, ohne den (oft dunklen)
+	 * Tisch daneben — so wie die gespeicherten Bilder, an denen die Schwellen gemessen sind.
+	 */
+	function guete(c: HTMLCanvasElement, q: Quad): GueteHinweis | null {
+		const xs = q.map((p) => p.x).sort((a, b) => a - b);
+		const ys = q.map((p) => p.y).sort((a, b) => a - b);
+		const [x, y, w, h] = [xs[1], ys[1], xs[2] - xs[1], ys[2] - ys[1]];
+		if (w < 20 || h < 20) return null;
+		// In Stufen wie beim Speichern, mit guter Glaettung (Abschlusspruefung 0.14.0, Wichtig 4).
+		let quelle: CanvasImageSource = c;
+		let [qx, qy, qw, qh] = [x, y, w, h];
+		const leinwaende: HTMLCanvasElement[] = [];
+		let ctx: CanvasRenderingContext2D | null = null;
+		for (const [bw, bh] of messStufen(w, h)) {
+			const t = document.createElement('canvas');
+			t.width = bw;
+			t.height = bh;
+			ctx = t.getContext('2d', { willReadFrequently: true });
+			if (!ctx) return null;
+			ctx.imageSmoothingEnabled = true;
+			ctx.imageSmoothingQuality = 'high';
+			ctx.drawImage(quelle, qx, qy, qw, qh, 0, 0, bw, bh);
+			leinwaende.push(t);
+			[quelle, qx, qy, qw, qh] = [t, 0, 0, bw, bh];
+		}
+		if (!ctx) return null;
+		const [bw, bh] = [qw, qh];
+		const grau = grauAus(ctx.getImageData(0, 0, bw, bh).data);
+		for (const t of leinwaende) {
+			t.width = 0;
+			t.height = 0;
+		}
+		return gueteHinweis({ helligkeit: helligkeit(grau), schaerfe: schaerfe(grau, bw, bh) });
+	}
+	let gueteWert = $state<GueteHinweis | null>(null);
+	// 300 ms nach der letzten Aenderung der Ecken (oder nach dem Drehen) neu messen.
+	$effect(() => {
+		const c = leinwand;
+		const q = quad;
+		if (!guetePruefen || !c || !q) return;
+		const uhr = setTimeout(() => {
+			try {
+				gueteWert = guete(c, q);
+			} catch {
+				gueteWert = null;
+			}
+		}, 300);
+		return () => clearTimeout(uhr);
+	});
 
 	let leinwand = $state<HTMLCanvasElement | null>(null);
 	let viertel = $state(0);
@@ -185,6 +240,12 @@
 	</div>
 
 	{#if fehler}<p class="text-sm font-semibold text-rot-dunkel">{fehler}</p>{/if}
+	{#if gueteWert}
+		<!-- Hinweis, keine Sperre (Entwurf 2026-10-30-warnung-pdf): hochladen bleibt moeglich. -->
+		<p class="rounded-xl bg-bernstein-flaeche px-3.5 py-2.5 text-[13px] font-semibold text-bernstein" role="status">
+			{GUETE_TEXT[gueteWert]}
+		</p>
+	{/if}
 
 	<div class="grid gap-2">
 		<button

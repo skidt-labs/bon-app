@@ -282,3 +282,28 @@ describe('missing_raw_text', () => {
     expect(checkPlausibility(r, NOW)).not.toContain('missing_raw_text');
   });
 });
+
+describe('checkPlausibility — MwSt-Block mit Lesefehlern des Modells (Erkennung optimieren, 08.12.2026)', () => {
+  const v = (rate: number, netCents: number, taxCents: number, grossCents: number) => ({ rate, netCents, taxCents, grossCents });
+
+  it('übergeht eine 0-%-Zeile, wenn die übrigen Zeilen die Endsumme ergeben (Summenzeile als Satz gelesen)', () => {
+    const r = receipt({ vatSummary: [v(7, 300, 21, 321), v(19, 52, 10, 62), v(0, 0, 0, 31)] });
+    expect(checkPlausibility(r, NOW)).not.toContain('vat_mismatch');
+  });
+
+  it('zählt eine doppelt gelesene Zeile nur einmal', () => {
+    const r = receipt({ vatSummary: [v(19, 321, 62, 383), v(7, 358, 25, 383)] });
+    expect(checkPlausibility(r, NOW)).not.toContain('vat_mismatch');
+  });
+
+  it('meldet weiter, wenn nur EIN echter Steuersatz die Endsumme trifft und der andere fehlt', () => {
+    // Endsumme = 19-%-Zeile, die 7-%-Zeile ist echt (kein 0 %, kein Doppel) — bleibt ein Befund.
+    const r = receipt({ vatSummary: [v(19, 321, 62, 383), v(7, 100, 7, 107)] });
+    expect(checkPlausibility(r, NOW)).toContain('vat_mismatch');
+  });
+
+  it('meldet weiter, wenn auch ohne 0-%-Zeile nichts aufgeht', () => {
+    const r = receipt({ vatSummary: [v(7, 100, 7, 107), v(0, 0, 0, 31)] });
+    expect(checkPlausibility(r, NOW)).toContain('vat_mismatch');
+  });
+});

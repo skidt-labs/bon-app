@@ -1,5 +1,6 @@
 import { ocrLesen, OCR_ZEITLIMIT_MS } from './lesen';
 import type { ExecFileImpl } from './lesen';
+import type { Ecken } from '$lib/bons/neigung';
 
 /**
  * Die gemeinsame Schnittstelle, hinter der eine OCR-Engine steckt.
@@ -34,6 +35,8 @@ export type OcrZeile = {
 	text: string;
 	confidence: number | null;
 	box: OcrBox;
+	/** Seit 0.15.0, nur PaddleOCR: die vier schraegen Ecken des Kastens — daraus die Neigung. */
+	ecken?: Ecken;
 	woerter?: OcrWort[];
 };
 
@@ -42,10 +45,11 @@ export type OcrZeile = {
  * soll die Zeilen tragen, die ein Mensch im Bild sucht — die Wortrahmen von Tesseract
  * wuerden das JSON verdreifachen, und niemand liest sie.
  */
-export type OcrZeileKurz = { text: string; box: OcrBox; confidence: number | null };
+export type OcrZeileKurz = { text: string; box: OcrBox; confidence: number | null; ecken?: Ecken };
 
+/** Ohne Woerter; die Ecken bleiben (0.15.0) — fehlen sie, entsteht kein leeres Feld. */
 export function kurz(zeilen: OcrZeile[]): OcrZeileKurz[] {
-	return zeilen.map(({ text, box, confidence }) => ({ text, box, confidence }));
+	return zeilen.map(({ text, box, confidence, ecken }) => ({ text, box, confidence, ...(ecken ? { ecken } : {}) }));
 }
 
 /**

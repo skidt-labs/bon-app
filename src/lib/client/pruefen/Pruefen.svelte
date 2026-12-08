@@ -15,6 +15,10 @@
 	import { restTage, restTageText } from '$lib/bons/papierkorb';
 	import { bildVersion, wartetAufLesen, leseKnopf } from '$lib/bons/anzeige';
 	import { bildHochladen, originalHolen } from '$lib/client/bons/bild';
+	import { eingangEntscheiden } from '$lib/client/eingang/eingang';
+	import { eingangsHerkunft } from '$lib/bons/eingang';
+	import { abgeschickt, aufteilung, aufteilungsText, markierteZuordnen, rumpfZeilen, speicherHinweis, zeilenHinweis } from './zuordnung';
+	import FuerAuswahl from './FuerAuswahl.svelte';
 	import BildBearbeiten from '$lib/client/bild/BildBearbeiten.svelte';
 	import Bonbild from './Bonbild.svelte';
 	import Bildstreifen from './Bildstreifen.svelte';
@@ -59,9 +63,13 @@
 				failureReason: string | null;
 				/** Seit wann im Papierkorb — null ausserhalb. */
 				verworfenAm: string | Date | null;
-				imagePath: string;
+				imagePath: string | null;
 				/** Das unbearbeitete Foto, wenn das Bild bearbeitet wurde (bons/bild.ts). */
 				originalImagePath: string | null;
+				/** E-Bon als PDF (0.14.0): dann „PDF herunterladen“ und kein „Bild bearbeiten“. */
+				pdfPath?: string | null;
+				/** Regel B (0.18.0): ohne Menschen bestätigt — Kennzeichen im Kopf. */
+				autoBestaetigt?: boolean;
 			};
 			/** Das vermutete Original, sofern sichtbar — siehe bons/doppelt.ts. */
 			original: {
@@ -77,12 +85,29 @@
 			stapel: Stapel;
 			/** Hochgeladen oder Verwalter: darf verwerfen, zurueckholen, endgueltig loeschen. */
 			darfVerwerfen: boolean;
+			/** 0.16.0: nur der Hochlader sieht den Schalter „privat behalten“. */
+			istHochlader?: boolean;
 			/** Hat die Cloud-Reserve den Bon gelesen? Dann ein ruhiger Vermerk (Entwurf 2026-10-01). */
 			vonReserve?: boolean;
 			/** Woerter der bestaetigten Bons mit Haeufigkeit — leer, wo nicht geraten wird. */
 			wortschatz?: [string, number][];
 			/** Davon die Woerter, die ein Mensch getippt hat — nur dorthin wird gleich eingesetzt. */
 			wortschatzGetippt?: string[];
+			/**
+			 * R2a Ziel-Bon (aus einem verbundenen Haushalt): kein Foto, nur die Kategorie aenderbar;
+			 * offen = wartet auf Annahme; gebunden = haengt noch am Absender, Ablehnen moeglich.
+			 */
+			ziel?: {
+				zuordnungId: string;
+				haushalt: string;
+				person: string | null;
+				offen: boolean;
+				gebunden: boolean;
+				darfEntscheiden: boolean;
+			} | null;
+			/** R2a Absender: verbundene Haushalte (leer ohne Verbindung, ohne `zuordnen`, am Ziel-Bon). */
+			verbunden?: { id: string; name: string }[];
+			darfZuordnen?: boolean;
 		};
 	} = $props();
 
@@ -142,21 +167,57 @@
 	const leseWeg = $derived(leseKnopf(data.receipt.status, keinBonCode(data.receipt.needsReviewReason)));
 	/** Das vermutete Original liegt im Papierkorb — der Doppel-Hinweis muss das sagen. */
 	const originalImPapierkorb = $derived(data.original?.status === 'verworfen');
-	const offen = $derived(!wartet && !alsDoppel && !imPapierkorb && (!bestaetigt || entriegelt));
+	/** R2a: ein Ziel-Bon geht nur bestaetigt und entriegelt auf — und dann nur fuer die Kategorie. */
+	const ziel = $derived(data.ziel ?? null);
+	/** R2a Absender: „für“-Auswahl nur mit Verbindung und Recht, nie am Ziel-Bon (keine Ketten). */
+	const namen = $derived(new Map((data.verbunden ?? []).map((v) => [v.id, v.name])));
+	const zuordnen = $derived(data.darfZuordnen && (data.verbunden?.length ?? 0) > 0 && !ziel ? { optionen: data.verbunden! } : null);
+	const zeilenHinweise = $derived(zeilen.map((z) => zeilenHinweis(z, zeilen, namen)));
+	const teilung = $derived(aufteilungsText(aufteilung(zeilen, namen)));
+	const markiertZahl = $derived(zeilen.filter((z) => z.markiert).length);
+	let markiertFuer = $state<string | null>(null);
+	/** Laufende Zuordnungen dieses Bons, je eine — mit „Zurücknehmen“, solange im Ziel nichts angefasst ist. */
+	const laufende = $derived(
+		[...new Map(zeilen.filter((z) => abgeschickt(z)).map((z) => [z.zuordnung!.zuordnungId, z.zuordnung!])).values()]
+	);
+	const offen = $derived(!wartet && !alsDoppel && !imPapierkorb && (ziel ? bestaetigt && entriegelt : !bestaetigt || entriegelt));
 	/** Welche Rueckfrage gerade offen ist — in der Seite, weil confirm() hier nicht taugt. */
-	let rueckfrage = $state<null | 'verwerfen' | 'loeschen' | 'bild' | 'trotzdem'>(null);
+	let rueckfrage = $state<null | 'verwerfen' | 'loeschen' | 'bild' | 'trotzdem' | 'ablehnen'>(null);
 	/** Ein Fehler aus der Rueckfrage steht IN ihr, sie bleibt dann offen (1.6, 1.7). */
 	let rueckfrageFehler = $state('');
 	/** Welcher Knopf der Bild-Rueckfrage gerade arbeitet — fuer „Lädt …" (1.7). */
 	let arbeit = $state<null | 'bild' | 'original'>(null);
 
-	function fragen(art: 'verwerfen' | 'loeschen' | 'bild' | 'trotzdem') {
+	function fragen(art: 'verwerfen' | 'loeschen' | 'bild' | 'trotzdem' | 'ablehnen') {
 		rueckfrage = art;
 		rueckfrageFehler = '';
 	}
 	function rueckfrageSchliessen() {
 		rueckfrage = null;
 		rueckfrageFehler = '';
+	}
+
+	/**
+	 * R2a: Eingang annehmen oder (nach der Rueckfrage) ablehnen. Abgelehnt ist der Bon weg —
+	 * zurueck in den Posteingang. Ein Fehler beim Ablehnen steht in der Rueckfrage.
+	 */
+	async function zielEntscheiden(e: 'annehmen' | 'ablehnen') {
+		if (!ziel || busy) return;
+		busy = true;
+		meldung = '';
+		try {
+			const r = await eingangEntscheiden(ziel.zuordnungId, e);
+			if (!r.ok) {
+				if (e === 'ablehnen') rueckfrageFehler = r.meldung;
+				else meldung = r.meldung;
+				return;
+			}
+			rueckfrage = null;
+			if (e === 'ablehnen') await goto('/inbox');
+			else await invalidateAll();
+		} finally {
+			busy = false;
+		}
 	}
 	/** Das Foto im Bearbeiten-Bildschirm (bild/BildBearbeiten.svelte), sonst null. */
 	let bearbeitung = $state<HTMLImageElement | null>(null);
@@ -165,7 +226,7 @@
 	const version = $derived(bildVersion(data.receipt.imagePath));
 	/** Bearbeiten und neu lesen: nur fehlgeschlagene und zu pruefende Bons (Entscheidung 27.09.2026). */
 	const bildBearbeitbar = $derived(
-		data.darfVerwerfen && (data.receipt.status === 'failed' || data.receipt.status === 'review')
+		data.darfVerwerfen && !data.receipt.pdfPath && (data.receipt.status === 'failed' || data.receipt.status === 'review')
 	);
 	/**
 	 * Der Doppel-Hinweis ist offen, solange niemand „doppelt" oder „eigener Einkauf" gesagt
@@ -297,8 +358,16 @@
 	type Aktion = 'bestaetigen' | 'spaeter' | 'korrektur';
 	let konflikt = $state<{ code: 'veraltet' | 'status' | 'doppel'; satz: string; aktion: Aktion } | null>(null);
 
-	/** null: nicht gespeichert (die Meldung steht in `meldung` oder `konflikt`). */
-	async function senden(bestaetigen: boolean, aktion: Aktion, ueberschreiben = false): Promise<{ doppelt: boolean } | null> {
+	/**
+	 * null: nicht gespeichert (die Meldung steht in `meldung` oder `konflikt`). `hinweis` (R2a):
+	 * was abgeschickt wurde oder wegfiel; `wichtig`, wenn etwas wegfiel — dann bleibt die Seite
+	 * stehen und sagt es, statt weiterzuspringen.
+	 */
+	async function senden(
+		bestaetigen: boolean,
+		aktion: Aktion,
+		ueberschreiben = false
+	): Promise<{ doppelt: boolean; hinweis: string; wichtig: boolean } | null> {
 		meldung = '';
 		konflikt = null;
 		try {
@@ -307,22 +376,8 @@
 				headers: { 'content-type': 'application/json' },
 				body: JSON.stringify({
 					receipt: kopf,
-					// Ausdruecklich die elf Felder des Vertrags, nicht „alles ausser ocrZeile":
-					// die geladenen Zeilen tragen auch receiptId, productId und confidence mit,
-					// die dort nichts zu suchen haben.
-					items: zeilen.map((z) => ({
-						id: z.id,
-						lineNo: z.lineNo,
-						rawText: z.rawText,
-						lineType: z.lineType,
-						quantity: z.quantity,
-						unit: z.unit,
-						unitPriceCents: z.unitPriceCents,
-						totalPriceCents: z.totalPriceCents,
-						vatClass: z.vatClass,
-						appliesToLine: z.appliesToLine,
-						categoryId: z.categoryId
-					})),
+					// Ausdruecklich die Felder des Vertrags samt `fuer` (zuordnung.ts, rumpfZeilen).
+					items: rumpfZeilen(zeilen),
 					geloescht,
 					ueberschreiben,
 					// Mit welchem Status diese Seite den Bon kennt — der Server lehnt ab, wenn er
@@ -352,12 +407,43 @@
 			verlaufLeeren();
 			// Ein von Hand eingetragener Fehlschlag kann sich als Doppel herausstellen: dann
 			// ist er gespeichert, aber NICHT bestaetigt (confirm/+server.ts).
-			const antwort = (await res.json().catch(() => null)) as { doppelt?: unknown } | null;
-			return { doppelt: antwort?.doppelt === true };
+			const antwort = (await res.json().catch(() => null)) as {
+				doppelt?: unknown;
+				zuordnung?: { abgeschickt: { haushalt: string; positionen: number }[]; weggefallen: string[] };
+				vormerkungenWeg?: number;
+			} | null;
+			return {
+				doppelt: antwort?.doppelt === true,
+				hinweis: speicherHinweis(antwort),
+				wichtig: (antwort?.zuordnung?.weggefallen.length ?? 0) > 0 || (antwort?.vormerkungenWeg ?? 0) > 0
+			};
 		} catch {
 			meldung = 'Keine Verbindung — bitte später noch einmal versuchen.';
 			return null;
 		}
+	}
+
+	/** R2a: die markierten Artikelzeilen vormerken (gespeichert wird mit Später/Bestätigen/Korrektur). */
+	function markierteVormerken() {
+		merke(`${markiertZahl} ${markiertZahl === 1 ? 'Position' : 'Positionen'} zugeordnet`);
+		zeilen = markierteZuordnen(zeilen, markiertFuer);
+	}
+
+	/** R2a: eine abgeschickte Zuordnung zuruecknehmen, solange im Ziel niemand angefasst hat. */
+	async function zuruecknehmen(zuordnungId: string, haushalt: string) {
+		await warte(async () => {
+			meldung = '';
+			const r = await eingangEntscheiden(zuordnungId, 'zuruecknehmen');
+			await neuLadenMitHinweis(r.ok ? `Von ${haushalt} zurückgenommen — die Positionen zählen wieder bei uns.` : r.meldung);
+		});
+	}
+
+	/** R2a: neu laden und den Hinweis stehen lassen (der Ladeeffekt leert `meldung`). */
+	async function neuLadenMitHinweis(text: string) {
+		await invalidateAll();
+		angezeigt = '';
+		await tick();
+		meldung = text;
 	}
 
 	/** Weiter im Stapel — aber auf den Bon, der NACH dem Speichern der naechste ist.
@@ -381,7 +467,9 @@
 				return;
 			}
 			bezuegeBereinigen();
-			if (!(await senden(false, 'spaeter', ueberschreiben))) return;
+			const ergebnis = await senden(false, 'spaeter', ueberschreiben);
+			if (!ergebnis) return;
+			if (ergebnis.wichtig) return neuLadenMitHinweis(ergebnis.hinweis);
 			await weiter(false);
 		});
 	}
@@ -411,9 +499,13 @@
 		}
 		await warte(async () => {
 			const geleert = bezuegeBereinigen();
-			if (!(await senden(false, 'korrektur', ueberschreiben))) return;
+			const ergebnis = await senden(false, 'korrektur', ueberschreiben);
+			if (!ergebnis) return;
 			entriegelt = false;
-			meldung = 'Korrektur gespeichert.' + bezugSatz(geleert);
+			const text = ['Korrektur gespeichert.' + bezugSatz(geleert), ergebnis.hinweis].filter(Boolean).join(' ');
+			// R2a: Abgeschicktes oder Weggefallenes aendert Hinweise und Sperren der Zeilen — neu laden.
+			if (ergebnis.hinweis) return neuLadenMitHinweis(text);
+			meldung = text;
 		});
 	}
 
@@ -697,6 +789,7 @@
 		await warte(async () => {
 			const ergebnis = await senden(true, 'bestaetigen', ueberschreiben);
 			if (!ergebnis) return;
+			if (ergebnis.wichtig && !ergebnis.doppelt) return neuLadenMitHinweis(ergebnis.hinweis);
 			if (ergebnis.doppelt) {
 				// Nicht weiter: neu laden, dann steht hier das Doppel-Band mit dem Original. Erst
 				// laden, dann zuruecksetzen — sonst baute der Effekt die Kopie aus den alten Daten.
@@ -778,8 +871,35 @@
 			{/if}
 		{:else if alsDoppel}
 			<span class="mr-auto text-[12.5px] font-semibold text-gedaempft lg:mr-0">Als Doppel markiert</span>
+		{:else if ziel && !(bestaetigt && entriegelt)}
+			<!-- R2a: annehmen/ablehnen nur Besitzer/Verwalter; Korrigieren heisst hier Kategorien. -->
+			<span class="mr-auto text-[12.5px] font-semibold text-gedaempft lg:mr-0">
+				{ziel.offen ? `Wartet auf Annahme${ziel.darfEntscheiden ? '' : ' durch Besitzer oder Verwalter'}` : 'Bestätigt'}
+			</span>
+			{#if ziel.gebunden && ziel.darfEntscheiden}
+				<button
+					type="button"
+					class="rounded-xl border border-linie bg-papier px-3.5 py-2 text-sm font-bold text-rot-dunkel disabled:opacity-60"
+					disabled={busy}
+					onclick={() => fragen('ablehnen')}>Ablehnen</button
+				>
+			{/if}
+			{#if ziel.offen && ziel.darfEntscheiden}
+				<button
+					type="button"
+					class="flex-1 rounded-xl bg-tuerkis px-4 py-2 text-sm font-extrabold text-white disabled:opacity-60 lg:flex-none"
+					disabled={busy}
+					onclick={() => zielEntscheiden('annehmen')}>{busy ? 'Speichert …' : 'Annehmen'}</button
+				>
+			{:else if bestaetigt}
+				<button type="button" class="rounded-xl border border-linie bg-papier px-4 py-2 text-sm font-bold" onclick={() => (entriegelt = true)}
+					>Kategorien ändern</button
+				>
+			{/if}
 		{:else if bestaetigt && !entriegelt}
-			<span class="mr-auto text-[12.5px] font-semibold text-gedaempft lg:mr-0">Bestätigt</span>
+			<span class="mr-auto text-[12.5px] font-semibold text-gedaempft lg:mr-0"
+				>{data.receipt.autoBestaetigt ? 'Automatisch bestätigt' : 'Bestätigt'}</span
+			>
 			<button
 				type="button"
 				class="rounded-xl border border-linie bg-papier px-4 py-2 text-sm font-bold"
@@ -791,6 +911,7 @@
 			bedeutet. Und darunter steht im Klartext, was passiert — kein Schloss-Symbol,
 			das man erst deuten muss.
 		-->
+		{#if data.istHochlader !== false}
 		<label class="flex w-full items-start gap-2.5 px-0.5 lg:w-auto">
 			<input
 				type="checkbox"
@@ -805,6 +926,7 @@
 				</span>
 			</span>
 		</label>
+		{/if}
 			<button
 				type="button"
 				class="rounded-xl border border-linie bg-papier px-3.5 py-2 text-sm font-bold"
@@ -826,6 +948,7 @@
 			bedeutet. Und darunter steht im Klartext, was passiert — kein Schloss-Symbol,
 			das man erst deuten muss.
 		-->
+		{#if data.istHochlader !== false}
 		<label class="flex w-full items-start gap-2.5 px-0.5 lg:w-auto">
 			<input
 				type="checkbox"
@@ -840,6 +963,7 @@
 				</span>
 			</span>
 		</label>
+		{/if}
 			<button
 				type="button"
 				class="rounded-xl border border-linie bg-papier px-3.5 py-2 text-sm font-bold disabled:opacity-60"
@@ -872,6 +996,7 @@
 				>{kopf.merchantNameRaw ?? 'Unbekannter Händler'}</b
 			>
 			<span class="text-[12px] text-gedaempft lg:text-[12.5px]">
+				{#if ziel}{eingangsHerkunft({ vonHaushalt: ziel.haushalt, vonPerson: ziel.person })} · kein Foto ·{/if}
 				{zeilen.length}
 				{zeilen.length === 1 ? 'Position' : 'Positionen'}
 				{#if data.stapel.position > 0}
@@ -906,7 +1031,16 @@
 				onclick={() => fragen('bild')}><span class="hidden sm:inline">Bild bearbeiten</span><span class="sm:hidden">Bild</span></button
 			>
 		{/if}
-		{#if !wartet && !imPapierkorb}
+		{#if data.receipt.pdfPath}
+			<a
+				href="/receipts/{data.receipt.id}/pdf"
+				download
+				class="shrink-0 rounded-xl border border-linie bg-papier px-3 py-1.5 text-[13px] font-bold"
+				aria-label="PDF herunterladen"
+				title="PDF herunterladen"><span class="hidden sm:inline">PDF herunterladen</span><span class="sm:hidden">PDF</span></a
+			>
+		{/if}
+		{#if !wartet && !imPapierkorb && !ziel}
 			<a
 				href="/receipts/{data.receipt.id}/vergleich"
 				class="shrink-0 rounded-xl border border-linie bg-papier px-3 py-1.5 text-[13px] font-bold"
@@ -928,24 +1062,29 @@
 	<div class="grid lg:min-h-0 lg:flex-1 lg:grid-cols-[minmax(360px,520px)_1fr]">
 		<!-- Am Handy ein Streifen oben, der an die Stelle springt; am Schreibtisch die
 		     volle Spalte mit Zoom und Werkzeugleiste. -->
-		<div class="lg:hidden">
-			<Bildstreifen
-				bonId={data.receipt.id}
-				bildVersion={version}
-				zeilen={data.ocrZeilen}
-				gewaehlt={bildZeile}
-				onoeffnen={() => (vollbild = true)}
-			/>
-		</div>
-		<aside class="hidden min-h-0 border-r border-linie lg:block">
-			<Bonbild
-				bonId={data.receipt.id}
-				bildVersion={version}
-				zeilen={data.ocrZeilen}
-				gewaehlt={bildZeile}
-				onwaehlen={bildWaehlen}
-			/>
-		</aside>
+		{#if version}
+			<div class="lg:hidden">
+				<Bildstreifen
+					bonId={data.receipt.id}
+					bildVersion={version}
+					zeilen={data.ocrZeilen}
+					gewaehlt={bildZeile}
+					onoeffnen={() => (vollbild = true)}
+				/>
+			</div>
+			<aside class="hidden min-h-0 border-r border-linie lg:block">
+				<Bonbild
+					bonId={data.receipt.id}
+					bildVersion={version}
+					zeilen={data.ocrZeilen}
+					gewaehlt={bildZeile}
+					onwaehlen={bildWaehlen}
+				/>
+			</aside>
+		{:else}
+			<!-- R2a: ein Ziel-Bon hat kein Foto. -->
+			<aside class="hidden border-r border-linie p-4 text-sm text-gedaempft lg:block">Zu diesem Bon gibt es kein Foto.</aside>
+		{/if}
 
 		<!-- `content-start` statt fester Zeilenaufteilung: bis zum 27.09.2026 stand hier
 		     `grid-rows-[auto_auto_1fr_auto]`, und die dehnbare Zeile war die DRITTE — egal,
@@ -1102,6 +1241,8 @@
 			<!-- `display: contents`, damit das fieldset nichts am Aufbau aendert — es dient
 			     allein dazu, ALLE Felder darin auf einmal zu sperren. -->
 			<fieldset disabled={!offen} class="contents" onfocusin={feldFokus} oninput={feldEingabe}>
+				<!-- R2a: der Kopf eines Ziel-Bons stammt vom Absender und bleibt gesperrt. -->
+				<fieldset disabled={!!ziel} class="contents">
 				<Kopfdaten
 					bind:merchantNameRaw={kopf.merchantNameRaw}
 					bind:purchasedAt={kopf.purchasedAt}
@@ -1109,6 +1250,7 @@
 					bind:paymentMethod={kopf.paymentMethod}
 					bind:summeUngueltig
 				/>
+				</fieldset>
 
 			{#if beanstandungen.length || abw.size || sperren.length || rechnungOffen || (offen && unsicherZahl) || (offen && vermutet.length)}
 				<div
@@ -1139,6 +1281,14 @@
 				</p>
 			{/if}
 
+			{#if zuordnen && markiertZahl > 0}
+				<div class="flex flex-wrap items-center gap-2 rounded-xl border border-linie bg-papier px-3 py-2 text-[13px] font-semibold">
+					<span>{markiertZahl} markiert</span>
+					<FuerAuswahl bind:wert={markiertFuer} optionen={zuordnen.optionen} label="Für wen sind die markierten Positionen?" />
+					<button type="button" class="rounded-lg bg-tuerkis px-3 py-1 font-extrabold text-white" onclick={markierteVormerken}>Markierte zuordnen</button>
+				</div>
+			{/if}
+
 			<Positionen
 				bind:zeilen
 				bind:ungueltigeZeilen
@@ -1148,6 +1298,9 @@
 				unsicher={offen ? unsicher : []}
 				{textVorschlaege}
 				kategorien={data.kategorien}
+				nurKategorie={!!ziel}
+				{zuordnen}
+				hinweise={zeilenHinweise}
 				onwaehlen={waehlen}
 				oneinfuegen={(i) => {
 					merke(`Zeile unter ${zeilen[i].lineNo} eingefügt`);
@@ -1193,6 +1346,7 @@
 			<div
 				class="flex items-center gap-4 border-t border-linie py-3 text-[13px] font-semibold text-gedaempft"
 			>
+				{#if !ziel}
 				<button
 					type="button"
 					class="font-bold text-tuerkis-dunkel"
@@ -1201,6 +1355,7 @@
 						zeilen = zeileEinfuegen(zeilen, zeilen.length - 1);
 					}}>+ Zeile</button
 				>
+				{/if}
 				<span class="ml-auto tabular-nums">
 					Positionen <b class="text-tinte">{formatCents(summe)} €</b> · Endsumme
 					<b class="text-tinte"
@@ -1212,6 +1367,22 @@
 				</span>
 			</div>
 			</fieldset>
+			{#if teilung || laufende.length > 0}
+				<!-- R2a: was bei uns zaehlt und was woanders hingeht; Zuruecknehmen je Zuordnung. -->
+				<div class="grid gap-1.5 rounded-xl bg-chip px-3.5 py-2.5 text-[13px] font-semibold text-gedaempft">
+					{#if teilung}<p class="tabular-nums">{teilung}{offen && !bestaetigt && zeilen.some((z) => z.fuer) ? ' · abgeschickt wird beim Bestätigen' : ''}</p>{/if}
+					{#each laufende as z (z.zuordnungId)}
+						<p class="flex flex-wrap items-center gap-2">
+							{z.angefasst ? `${z.haushalt} hat die Positionen übernommen — zurückgeben kann nur ${z.haushalt} (Ablehnen).` : `An ${z.haushalt} abgeschickt.`}
+							{#if !z.angefasst && data.darfZuordnen}
+								<button type="button" class="font-extrabold text-tuerkis-dunkel underline disabled:opacity-60" disabled={busy} onclick={() => zuruecknehmen(z.zuordnungId, z.haushalt)}
+									>Zurücknehmen</button
+								>
+							{/if}
+						</p>
+					{/each}
+				</div>
+			{/if}
 			{#if meldung}<p class="pb-2 text-sm font-semibold text-rot-dunkel">{meldung}</p>{/if}
 			{@render hinweisZeile('hidden pb-2 lg:flex')}
 		</main>
@@ -1239,7 +1410,9 @@
 	>
 		<div class="grid w-full max-w-sm gap-3 rounded-2xl bg-papier p-5 text-[14px]">
 			<b id="rueckfrage-titel" class="text-[16px] font-extrabold">
-				{rueckfrage === 'verwerfen'
+				{rueckfrage === 'ablehnen'
+					? 'Positionen ablehnen?'
+					: rueckfrage === 'verwerfen'
 					? 'Bon in den Papierkorb legen?'
 					: rueckfrage === 'bild'
 						? 'Bild bearbeiten?'
@@ -1265,6 +1438,9 @@
 					Nach dem Bearbeiten wird der Bon neu gelesen, die Positionen werden ersetzt.
 					{#if data.receipt.status === 'failed' && begonnen}Was du schon eingetragen hast, geht dabei verloren.{/if}
 					{#if data.receipt.originalImagePath}Das unbearbeitete Foto ist gespeichert und lässt sich zurückholen.{/if}
+					{#if zeilen.some((z) => z.fuer)}Vorgemerkte Zuordnungen an andere Haushalte fallen dabei weg.{/if}
+				{:else if rueckfrage === 'ablehnen'}
+					Der Bon verschwindet hier, die Positionen zählen wieder beim anderen Haushalt{ziel ? ` (${ziel.haushalt})` : ''}.
 				{:else if rueckfrage === 'loeschen'}
 					Bild und Daten sind danach weg. Das lässt sich nicht rückgängig machen.
 				{:else if bestaetigt}
@@ -1290,6 +1466,13 @@
 						class="rounded-xl bg-tuerkis px-4 py-2 text-sm font-extrabold text-white disabled:opacity-60"
 						disabled={busy}
 						onclick={trotzdemBestaetigen}>Trotzdem bestätigen</button
+					>
+				{:else if rueckfrage === 'ablehnen'}
+					<button
+						type="button"
+						class="rounded-xl bg-rot-dunkel px-4 py-2 text-sm font-extrabold text-white disabled:opacity-60"
+						disabled={busy}
+						onclick={() => zielEntscheiden('ablehnen')}>{busy ? 'Lehnt ab …' : 'Ablehnen'}</button
 					>
 				{:else if rueckfrage === 'bild'}
 					{#if data.receipt.originalImagePath}
@@ -1388,7 +1571,7 @@
 	</div>
 {/if}
 
-{#if vollbild}
+{#if vollbild && version}
 	<Vollbild
 		bonId={data.receipt.id}
 				bildVersion={version}

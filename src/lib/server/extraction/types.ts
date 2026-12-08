@@ -156,5 +156,19 @@ export interface ExtractionProvider {
    * `frist` (Sammelfassung 0.11.0, 4.5): die Frist des Auftrags; der Textweg gibt sie an den
    * Modellaufruf weiter (Reserve nur mit genug Restzeit). `signal` endet ohnehin an ihr.
    */
-  extract(image: Buffer, signal?: AbortSignal, opts?: { ohneVorpruefung?: boolean; frist?: AuftragsFrist }): Promise<ExtractionResult>;
+  extract(
+    image: Buffer,
+    signal?: AbortSignal,
+    opts?: {
+      ohneVorpruefung?: boolean;
+      frist?: AuftragsFrist;
+      /**
+       * Die Lesung vom Hochladen (einlesen/vorablesen.ts, 0.14.0) fuer GENAU dieses Bild: dann
+       * liest der Anbieter nicht noch einmal. Der Worker prueft vorher, dass das Bild dasselbe ist.
+       */
+      vorab?: { text: string; zeilen: OcrZeileKurz[] | null; lauf: OcrLaufDaten };
+      /** Textebene eines PDF-Bons: geht, wenn brauchbar, statt des OCR-Texts ans Modell. */
+      pdfText?: string | null;
+    }
+  ): Promise<ExtractionResult>;
 }

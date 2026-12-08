@@ -203,11 +203,22 @@ def _ohne_doppelte(erkennungen: list[dict]) -> list[dict]:
         for i, vorhanden in enumerate(behalten):
             if _deckung(e["box"], vorhanden["box"]) >= KACHEL_DECKUNG:
                 if e["confidence"] > vorhanden["confidence"]:
-                    behalten[i] = {**e, "box": vorhanden["box"]}
+                    # Rahmen UND Ecken des ersten Fundes: beide beschreiben dieselbe Lage,
+                    # sonst passte die Neigung nicht mehr zum Rahmen.
+                    lage = {k: vorhanden[k] for k in ("box", "ecken") if k in vorhanden}
+                    behalten[i] = {**e, **lage}
                 break
         else:
             behalten.append(e)
     return behalten
+
+
+def _verschiebe(e: dict, oben: int) -> dict:
+    """Eine Erkennung aus einer Kachel in Bildkoordinaten: Rahmen und Ecken um `oben` nach unten."""
+    e["box"][1] += oben
+    if "ecken" in e:
+        e["ecken"] = [[x, y + oben] for x, y in e["ecken"]]
+    return e
 
 
 def _erkenne_feld(feld) -> list[dict]:
@@ -237,6 +248,11 @@ def _erkenne_feld(feld) -> list[dict]:
                     int(max(xs) - min(xs)),
                     int(max(ys) - min(ys)),
                 ],
+                # Die vier Ecken selbst (0.15.0): oben-links, oben-rechts, unten-rechts,
+                # unten-links, wie PaddleOCR sie liefert. Aus der Oberkante liest die App
+                # die Neigung des Bons ($lib/bons/neigung.ts) — das Rechteck oben hat sie
+                # verloren.
+                "ecken": [[int(p[0]), int(p[1])] for p in ecken],
             }
         )
     return erkennungen
@@ -267,8 +283,7 @@ def _erkenne(daten: bytes) -> list[dict]:
     while oben < hoehe:
         unten = min(oben + MAX_KACHEL_HOEHE, hoehe)
         for e in _erkenne_feld(voll[oben:unten]):
-            e["box"][1] += oben
-            gesammelt.append(e)
+            gesammelt.append(_verschiebe(e, oben))
         if unten >= hoehe:
             break
         oben += schritt

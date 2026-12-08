@@ -11,7 +11,9 @@ const STATUS: Record<string, string> = {
 	confirmed: 'Bestätigt',
 	failed: 'Fehlgeschlagen',
 	doppelt: 'Doppelt',
-	verworfen: 'Im Papierkorb'
+	verworfen: 'Im Papierkorb',
+	// R2a: Ziel-Bon aus einem verbundenen Haushalt, noch nicht angenommen.
+	eingang: 'Wartet auf Annahme'
 };
 
 const QUELLE: Record<string, string> = {
@@ -87,7 +89,11 @@ export function filterLink(aktuell: URLSearchParams, aenderung: Record<string, s
  * zwischengespeichert; seit es sich bearbeiten laesst (bons/bild.ts), muss die Adresse sich
  * mit dem Bild aendern — sonst zeigte der Browser weiter das alte.
  */
-export function bildVersion(pfad: string): string {
+export function bildVersion(pfad: string): string;
+/** R2a: ein Ziel-Bon hat kein Bild — dann gibt es auch keine Fassung (null). */
+export function bildVersion(pfad: string | null): string | null;
+export function bildVersion(pfad: string | null): string | null {
+	if (pfad === null) return null;
 	const name = pfad.split('/').pop() ?? pfad;
 	return name.replace(/\.[^.]+$/, '');
 }

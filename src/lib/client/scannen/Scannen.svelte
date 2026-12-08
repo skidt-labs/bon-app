@@ -5,13 +5,34 @@
 	import { afterNavigate } from '$app/navigation';
 	import Seite from '$lib/client/geruest/Seite.svelte';
 	import { abholen } from './uebergabe';
+	import { istPdfDatei, hinweiseVerteilen, sofortLoeschenAnfrage, type BonHinweis } from './hinweise';
+	import { grundTexte } from '$lib/bons/hinweise';
 
 	// Nutzer und Haushalt kommen aus dem Layout — diese Komponente zeigen zwei Adressen
 	// (/scan und, am Handy, die Eingangstuer /), deshalb als Eigenschaft statt aus einem
 	// eigenen Loader.
 	let {
 		data
-	}: { data: { user: { id: string; displayName: string } | null; haushalt: string | null } } = $props();
+	}: {
+		data: {
+			user: { id: string; displayName: string } | null;
+			haushalt: string | null;
+			/** 0.16.0 (Layout-Daten): aktiver Haushalt und Rolle dort. */
+			haushaltId?: string | null;
+			rolle?: string | null;
+		};
+	} = $props();
+
+	/**
+	 * 0.16.0: Schalter „privat“ — Vorgabe aus, dann sehen und pruefen alle im Haushalt den
+	 * Bon. Bleibt fuer diese Seite stehen, bis man ihn umlegt. Der Bon-Scanner hat ihn nicht.
+	 */
+	let privat = $state(false);
+	const darfPrivat = $derived(data.rolle !== 'bon_scanner');
+	/** Haushalt und Schalter vom Aufnahmezeitpunkt — die Outbox schickt sie spaeter mit. */
+	function aufnahme() {
+		return { ...(data.haushaltId ? { haushaltId: data.haushaltId } : {}), privat: darfPrivat && privat };
+	}
 	let file = $state<File | null>(null);
 	let img = $state<HTMLImageElement | null>(null);
 	let busy = $state(false);
@@ -21,6 +42,70 @@
 	let source = $state<'camera' | 'upload'>('camera');
 	/** Fotos, die in der IndexedDB-Outbox auf einen (erneuten) Sendeversuch warten. */
 	let waiting = $state(0);
+
+	/**
+	 * Warnungen nach dem Hochladen (0.14.0): eine Karte fuer ein einzelnes Foto, eine Liste am
+	 * Ende einer Mehrfachauswahl. Nachgesendete Fotos aus der Outbox (onMount) melden nichts.
+	 */
+	let auswahl = $state(0);
+	let karte = $state<BonHinweis | null>(null);
+	let sammel = $state<BonHinweis[]>([]);
+	let liste = $state(false);
+	/** Ids aus der Liste, die schon verworfen sind. */
+	let verworfen = $state<string[]>([]);
+	let hinweisFehler = $state('');
+	let kamera = $state<HTMLInputElement | null>(null);
+
+	function hinweiseAufnehmen(neu: BonHinweis[] | undefined) {
+		const r = hinweiseVerteilen(neu, { auswahl, sammel });
+		if (r.karte) karte = r.karte;
+		sammel = r.sammel;
+	}
+	/** Ende einer Auswahl: gesammelte Hinweise als Liste zeigen. */
+	function auswahlEnde() {
+		if (sammel.length > 0) liste = true;
+	}
+	async function neuFotografieren(id: string) {
+		hinweisFehler = '';
+		// Die Kamera im selben Klick oeffnen (iOS laesst eine Dateiauswahl nur aus einer
+		// Nutzergeste heraus zu), das Loeschen laeuft daneben.
+		const loeschen = sofortLoeschenAnfrage(id);
+		kamera?.click();
+		const fehler = await loeschen;
+		// Ueber `message`, nicht unter der Karte: kommt das neue Foto, ist die Karte schon weg —
+		// und der Mensch glaubte sonst, der schlechte Bon sei verschwunden (Abschlusspruefung Klein 3).
+		if (fehler) message = `Der vorige Bon ließ sich nicht löschen: ${fehler}`;
+		karte = null;
+	}
+	async function verwerfenAusListe(id: string) {
+		hinweisFehler = '';
+		const fehler = await sofortLoeschenAnfrage(id);
+		if (fehler) hinweisFehler = fehler;
+		else verworfen = [...verworfen, id];
+	}
+	function listeSchliessen() {
+		liste = false;
+		sammel = [];
+		verworfen = [];
+		hinweisFehler = '';
+	}
+
+	/** PDFs gehen ohne Bild bearbeiten direkt in die Outbox (E-Bons sind schon gerade). */
+	async function pdfsHochladen(pdfs: File[]) {
+		if (!data.user || pdfs.length === 0) return;
+		busy = true;
+		try {
+			for (const p of pdfs) await enqueueUpload(p, 'upload', data.user.id, aufnahme());
+			const result = await flushOutbox({ nutzerId: data.user.id });
+			waiting = await pendingCount();
+			hinweiseAufnehmen(result.hinweise);
+			message = describeFlush(result);
+		} catch (err) {
+			message = err instanceof Error ? err.message : String(err);
+		} finally {
+			busy = false;
+		}
+	}
 
 	// Beim Start der Seite (Reload, Return aus dem Hintergrund) und sobald der
 	// Browser wieder online ist: alles versuchen loszuschicken, was noch in der
@@ -89,15 +174,26 @@
 			releaseImage();
 			file = null;
 			img = null;
+			auswahlEnde();
 		}
 	}
 
 	async function start(files: File[], from: 'camera' | 'upload') {
 		if (files.length === 0) return;
-		source = from;
-		pending = files.slice(1);
+		karte = null;
+		listeSchliessen();
+		auswahl = files.length;
+		const pdfs = files.filter(istPdfDatei);
+		const bilder = files.filter((f) => !istPdfDatei(f));
 		message = '';
-		await loadForCrop(files[0]);
+		await pdfsHochladen(pdfs);
+		if (bilder.length === 0) {
+			auswahlEnde();
+			return;
+		}
+		source = from;
+		pending = bilder.slice(1);
+		await loadForCrop(bilder[0]);
 	}
 
 	async function pick(event: Event, from: 'camera' | 'upload') {
@@ -129,9 +225,10 @@
 			// nie ein aufgenommenes Foto, nur weil das Netz genau in diesem
 			// Moment weg war (oberstes Prinzip der App, Task 14).
 			if (!data.user) throw new Error('Nicht angemeldet');
-			await enqueueUpload(blob, source, data.user.id);
+			await enqueueUpload(blob, source, data.user.id, aufnahme());
 			const result = await flushOutbox({ nutzerId: data.user.id });
 			waiting = await pendingCount();
+			hinweiseAufnehmen(result.hinweise);
 			file = null;
 			img = null;
 
@@ -143,6 +240,7 @@
 			} else {
 				releaseImage();
 				message = describeFlush(result);
+				auswahlEnde();
 			}
 		} catch (err) {
 			message = err instanceof Error ? err.message : String(err);
@@ -155,6 +253,9 @@
 		releaseImage();
 		img = null;
 		file = null;
+		// Schon hochgeladene schwierige Fotos dieser Auswahl nicht verschweigen (Klein 1).
+		pending = [];
+		auswahlEnde();
 	}
 </script>
 
@@ -204,6 +305,7 @@
 					<span class="text-sm opacity-80">an der Kasse, direkt nach dem Zahlen</span>
 				</span>
 				<input
+					bind:this={kamera}
 					type="file"
 					accept="image/*"
 					capture="environment"
@@ -235,16 +337,26 @@
 				>
 				<span class="flex flex-col gap-0.5">
 					<span class="text-lg font-bold">Aus der Galerie</span>
-					<span class="text-sm text-gedaempft">mehrere auf einmal, auch lange Bons</span>
+					<span class="text-sm text-gedaempft">mehrere auf einmal, auch lange Bons und PDFs</span>
 				</span>
 				<input
 					type="file"
-					accept="image/*"
+					accept="image/*,application/pdf"
 					multiple
 					class="hidden"
 					onchange={(e) => pick(e, 'upload')}
 				/>
 			</label>
+
+			{#if darfPrivat}
+				<label class="flex items-center gap-3 px-1 text-sm">
+					<input type="checkbox" bind:checked={privat} class="h-5 w-5" />
+					<span>
+						<span class="font-bold">privat</span>
+						<span class="text-gedaempft">— nur ich sehe diesen Bon</span>
+					</span>
+				</label>
+			{/if}
 		</div>
 
 	{:else}
@@ -257,6 +369,7 @@
 				beschaeftigt={busy}
 				onfertig={upload}
 				onabbrechen={cancel}
+				guetePruefen
 			/>
 		</div>
 	{/if}
@@ -282,6 +395,57 @@
 				>
 				Sie gehen raus, sobald wieder Netz da ist.
 			</p>
+		</div>
+	{/if}
+
+	{#if karte}
+		<!-- Warnkarte nach einem einzelnen Foto (0.14.0): sofort neu fotografieren, solange der
+		     Bon noch in der Hand ist — oder behalten, dann laeuft er wie bisher. -->
+		<div class="mt-4 grid gap-3 rounded-2xl bg-bernstein-flaeche p-4" role="alert">
+			<div class="flex gap-3">
+				<img src="/receipts/{karte.id}/image?vorschau" alt="Vorschau des Bons" class="h-20 w-14 shrink-0 rounded-lg bg-white object-cover" />
+				<div class="grid content-start gap-1">
+					<b class="text-[15px] text-bernstein">Dieser Bon sieht schwierig aus</b>
+					<p class="text-sm text-[#6b5227]">{grundTexte(karte.gruende)}. Lieber neu fotografieren?</p>
+				</div>
+			</div>
+			{#if hinweisFehler}<p class="text-sm font-semibold text-rot-dunkel">{hinweisFehler}</p>{/if}
+			<div class="flex flex-wrap gap-2">
+				<button type="button" class="flex-1 rounded-xl bg-marine px-4 py-2.5 text-sm font-bold text-white" onclick={() => neuFotografieren(karte!.id)}
+					>Neu fotografieren</button
+				>
+				<button type="button" class="flex-1 rounded-xl border border-linie bg-papier px-4 py-2.5 text-sm font-bold" onclick={() => (karte = null)}
+					>Behalten</button
+				>
+			</div>
+		</div>
+	{/if}
+
+	{#if liste}
+		<!-- Am Ende einer Mehrfachauswahl: alle auffaelligen auf einmal (0.14.0). -->
+		<div class="mt-4 grid gap-3 rounded-2xl bg-bernstein-flaeche p-4" role="alert">
+			<b class="text-[15px] text-bernstein">
+				{sammel.length} von {auswahl} {auswahl === 1 ? 'Foto sieht' : 'Fotos sehen'} schwierig aus
+			</b>
+			<ul class="grid gap-2">
+				{#each sammel as h (h.id)}
+					<li class="flex items-center gap-3 rounded-xl bg-papier p-2">
+						<img src="/receipts/{h.id}/image?vorschau" alt="Vorschau" class="h-14 w-10 shrink-0 rounded bg-white object-cover" />
+						<span class="min-w-0 flex-1 text-[13px] text-gedaempft">{grundTexte(h.gruende)}</span>
+						{#if verworfen.includes(h.id)}
+							<span class="text-[13px] font-semibold text-gedaempft">verworfen</span>
+						{:else}
+							<button type="button" class="rounded-lg border border-linie px-2.5 py-1.5 text-[13px] font-bold text-rot-dunkel" onclick={() => verwerfenAusListe(h.id)}
+								>Verwerfen</button
+							>
+						{/if}
+					</li>
+				{/each}
+			</ul>
+			{#if hinweisFehler}<p class="text-sm font-semibold text-rot-dunkel">{hinweisFehler}</p>{/if}
+			<button type="button" class="rounded-xl border border-linie bg-papier px-4 py-2.5 text-sm font-bold" onclick={listeSchliessen}
+				>{verworfen.length ? 'Fertig' : 'Alle behalten'}</button
+			>
 		</div>
 	{/if}
 

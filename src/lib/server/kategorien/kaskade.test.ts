@@ -157,6 +157,15 @@ describe('ordneAusGedaechtnis', () => {
 		expect(sql.toLowerCase()).toContain('order by');
 	});
 
+	// Erkennung optimieren (Messlauf): ein Bon darf nur Regeln nutzen, die VOR seiner
+	// Bestaetigung entstanden sind — sonst faende er seine eigenen Korrekturen.
+	it('aliasKandidatenQuery mit vor: Bedingung auf created_at, ohne vor nicht', () => {
+		const mit = aliasKandidatenQuery('irgendwas', 'h1', new Date('2026-12-01T00:00:00Z')).toSQL();
+		expect(mit.sql).toMatch(/"product_aliases"\."created_at" < \$\d/);
+		const ohne = aliasKandidatenQuery('irgendwas', 'h1').toSQL();
+		expect(ohne.sql).not.toMatch(/"created_at" </);
+	});
+
 	// Befund 4/D (Klein): Konfidenzwerte sind benannte Konstanten statt verstreuter
 	// Zahlen — hier an den tatsaechlich erzeugten Werten nachgewiesen (kein bisheriger
 	// Test prueft die KONKRETEN Zahlen 100/60, nur "kleiner als 100" bzw. "rule").

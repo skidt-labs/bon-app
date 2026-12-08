@@ -50,15 +50,18 @@
 	<div class="min-h-dvh bg-flaeche font-sans text-tinte lg:flex">
 		<Symbolleiste
 			{aktiv}
-			zaehler={data.zaehler.brauchtDich}
+			zaehler={data.zaehler.posteingang}
 			nutzer={data.user.displayName}
 			haushalt={data.haushalt}
+			haushalte={data.haushalte}
+			haushaltId={data.haushaltId}
+			rolle={data.rolle}
 		/>
 		<div class="min-w-0 flex-1" class:pb-24={leisteUnten}>
 			{@render children()}
 		</div>
 		{#if leisteUnten}
-			<LeisteUnten {aktiv} zaehler={data.zaehler.brauchtDich} />
+			<LeisteUnten {aktiv} zaehler={data.zaehler.posteingang} rolle={data.rolle} />
 		{/if}
 	</div>
 {:else}

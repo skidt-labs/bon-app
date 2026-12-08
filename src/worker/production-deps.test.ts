@@ -36,7 +36,17 @@ const mocks = vi.hoisted(() => ({
 	// gefragt wurden. Voreinstellung: kein Modellaufruf (usage null) — wie ein Bon, den das
 	// Gedaechtnis ganz kannte.
 	bonEinsortieren: vi.fn(async (..._a: unknown[]) => ({ ausGedaechtnis: 0, vomModell: 0, unsortiert: 0, verworfen: [] as { itemId: string; slug: string }[], fehler: null as string | null, usage: null as { inputTokens: number; outputTokens: number } | null })),
-	echteModellDeps: vi.fn((o: unknown) => ({ frageModell: vi.fn(), o }))
+	echteModellDeps: vi.fn((o: unknown) => ({ frageModell: vi.fn(), o })),
+	// Regel B hat eigene Tests gegen die echte Datenbank (bons/autoBestaetigen.db.test.ts).
+	autoBestaetigen: vi.fn(async (..._a: unknown[]) => ({ bestaetigt: false, grund: 'aus' as string | null })),
+	bekannteHaendlerNamen: vi.fn(async (..._a: unknown[]) => [] as string[]),
+	autoStandLesen: vi.fn(async (..._a: unknown[]) => ({ totalGrossCents: 1, purchasedAt: null, merchantNameRaw: null, zeilen: 1 }) as unknown)
+}));
+
+vi.mock('$lib/server/bons/autoBestaetigen', () => ({
+	autoBestaetigen: mocks.autoBestaetigen,
+	bekannteHaendlerNamen: mocks.bekannteHaendlerNamen,
+	autoStandLesen: mocks.autoStandLesen
 }));
 
 vi.mock('$lib/server/kategorien/einsortieren', () => ({ bonEinsortieren: mocks.bonEinsortieren }));
@@ -702,6 +712,25 @@ describe('productionDeps — Rolle und Kategorie-Verbrauch (Cloud-Reserve)', () 
 		const nachtrag = mocks.updateCalls.filter((c) => c.table === extractionRuns);
 		expect(nachtrag).toHaveLength(1);
 		expect(nachtrag[0].set).toEqual({ kategorienInputTokens: 100, kategorienOutputTokens: 20, kategorienKostenMicro: 140 });
+	});
+
+	it('Regel B: fragt autoBestaetigen erst nach dem Einsortieren', async () => {
+		const reihenfolge: string[] = [];
+		mocks.autoStandLesen.mockImplementationOnce(async () => {
+			reihenfolge.push('stand');
+			return { totalGrossCents: 1, purchasedAt: null, merchantNameRaw: null, zeilen: 1 };
+		});
+		mocks.bonEinsortieren.mockImplementationOnce(async () => {
+			reihenfolge.push('einsortieren');
+			return { ausGedaechtnis: 0, vomModell: 0, unsortiert: 0, verworfen: [], fehler: null, usage: null };
+		});
+		mocks.autoBestaetigen.mockImplementationOnce(async (id: unknown) => {
+			reihenfolge.push(`auto ${id}`);
+			return { bestaetigt: true, grund: null };
+		});
+		await speichern(productionDeps(anbieter()));
+		expect(reihenfolge).toEqual(['stand', 'einsortieren', 'auto r1']);
+		expect(mocks.autoBestaetigen.mock.calls.at(-1)?.[2]).toEqual({ totalGrossCents: 1, purchasedAt: null, merchantNameRaw: null, zeilen: 1 });
 	});
 
 	it('ohne Kategorie-Verbrauch kein Nachtrag', async () => {

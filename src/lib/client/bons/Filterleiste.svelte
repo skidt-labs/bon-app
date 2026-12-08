@@ -16,6 +16,7 @@
 		{ id: 'wirdGelesen', text: 'Wird gelesen', n: zaehler.wirdGelesen },
 		{ id: 'fehlgeschlagen', text: 'Fehlgeschlagen', n: zaehler.fehlgeschlagen },
 		{ id: 'bestaetigt', text: 'Bestätigt', n: zaehler.bestaetigt },
+		{ id: 'automatisch', text: 'Automatisch bestätigt', n: null },
 		{ id: 'alle', text: 'Alle', n: null },
 		{ id: 'papierkorb', text: 'Papierkorb', n: zaehler.papierkorb }
 	]);

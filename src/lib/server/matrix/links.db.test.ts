@@ -55,8 +55,8 @@ describe.skipIf(!RUN)('nutzerZuMatrixId (live)', () => {
 
 		expect(await nutzerZuMatrixId(matrixUserId)).toEqual({
 			userId: nutzer.id,
-			householdId: haushalt.id,
-			displayName: 'Links-Test'
+			displayName: 'Links-Test',
+			haushalte: [{ householdId: haushalt.id, name: 'Links-Test', stichwort: null, rolle: 'mitglied', standard: false }]
 		});
 	});
 

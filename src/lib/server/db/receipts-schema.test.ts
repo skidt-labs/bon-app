@@ -9,9 +9,9 @@ describe('Bon-Schema', () => {
 		expect(getTableName(receiptItems)).toBe('receipt_items');
 		expect(getTableName(extractionRuns)).toBe('extraction_runs');
 	});
-	it('kennt genau die sieben Server-Status', () => {
+	it('kennt genau die acht Server-Status (R2a: eingang)', () => {
 		expect(receiptStatus.enumValues).toEqual([
-			'pending', 'extracting', 'review', 'confirmed', 'failed', 'doppelt', 'verworfen'
+			'pending', 'extracting', 'review', 'confirmed', 'failed', 'doppelt', 'verworfen', 'eingang'
 		]);
 	});
 	it('kennt alle sechs Zeilentypen', () => {

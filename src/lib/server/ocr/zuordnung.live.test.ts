@@ -42,6 +42,8 @@ describe.skipIf(AUS)('Zuordnung an einem echten Bon', () => {
 			.from(receipts)
 			.where(eq(receipts.id, BON_ID));
 		expect(bon, 'Bon nicht gefunden').toBeTruthy();
+		if (bon.pfad === null) throw new Error('Bon hat kein Bild (Ziel-Bon)');
+		const pfad = bon.pfad;
 
 		const positionen = await db
 			.select({
@@ -58,7 +60,7 @@ describe.skipIf(AUS)('Zuordnung an einem echten Bon', () => {
 		const anbieter = erzeugePaddleOcrAnbieter({ baseUrl: URL_ });
 		// Puffer, NICHT Pfad: PaddleOCR laeuft in einem eigenen Container und sieht das
 		// Dateisystem des Aufrufers nicht (der Anbieter lehnt einen Pfad ausdruecklich ab).
-		const bild = readFileSync(join('data', 'receipts', bon.pfad));
+		const bild = readFileSync(join('data', 'receipts', pfad));
 		const ergebnis = await anbieter.lies(bild, { mitBoxen: true, timeoutMs: 300_000 });
 		expect(
 			ergebnis.status,

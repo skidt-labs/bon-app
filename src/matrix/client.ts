@@ -17,7 +17,8 @@ import {
 // `require('@matrix-org/matrix-sdk-crypto-nodejs').StoreType`.
 import type { StoreType as RustSdkCryptoStoreType } from '@matrix-org/matrix-sdk-crypto-nodejs';
 import { PostgresStorageProvider } from './storage';
-import { nimmBildAuf, pruefeAngekuendigteGroesse, type AufnahmeErgebnis } from './ingest';
+import { beschriftungAus } from './beschriftung';
+import { anhangArt, nimmBildAuf, pruefeAngekuendigteGroesse, type AufnahmeErgebnis } from './ingest';
 import { antwortFuer } from './antworten';
 import { codeEinloesen } from '$lib/server/matrix/pairing';
 import { notifyMatrix } from '$lib/server/notify';
@@ -110,12 +111,14 @@ type RohesNachrichtenEreignis = {
 	content: {
 		msgtype?: string;
 		body?: string;
+		/** Gesetzt, wenn `body` eine Bildunterschrift ist (MSC2530) — s. beschriftungAus. */
+		filename?: string;
 		url?: string;
 		file?: EncryptedFile;
 		// W2b (Korrekturrunde 2): die vom sendenden Client ANGEKÜNDIGTE Grösse, damit
 		// sich ein zu grosses Bild ablehnen lässt, BEVOR es überhaupt heruntergeladen
 		// wird. Siehe `pruefeAngekuendigteGroesse` in ingest.ts für die Restlücke.
-		info?: { size?: number };
+		info?: { size?: number; mimetype?: string };
 	};
 };
 
@@ -480,9 +483,10 @@ export async function behandleNachricht(
 		return;
 	}
 
-	if (inhalt.msgtype !== 'm.image') {
+	// 0.14.0: auch ein PDF (E-Bon) als Datei.
+	if (anhangArt(inhalt) === null) {
 		await sendeSicher(roomId, 'Hinweistext', () =>
-			client.sendText(roomId, 'Schick mir ein Foto von einem Kassenbon.')
+			client.sendText(roomId, 'Schick mir ein Foto von einem Kassenbon oder ein PDF.')
 		);
 		return;
 	}
@@ -529,7 +533,8 @@ export async function behandleNachricht(
 		senderMatrixId: sender,
 		roomId,
 		bytes,
-		gesendetAm: new Date(ereignis.origin_server_ts)
+		gesendetAm: new Date(ereignis.origin_server_ts),
+		beschriftung: beschriftungAus(inhalt)
 	});
 
 	const { text, alarm } = antwortFuer(ergebnis);

@@ -83,7 +83,7 @@ describe.skipIf(!RUN)('Fremdschlüssel-Integrität (live)', () => {
   // das ganze Skript beim ersten Fehler abzubrechen: eine einzelne "-c"-Zeichenkette
   // läuft in einer Postgres-Sitzung als ein Batch — ohne den DO-Block würde der
   // INSERT-Fehler das Skript vor dem abschließenden ROLLBACK beenden.
-  it('lässt pro Rohtext nur einen händlerlosen Alias zu', () => {
+  it('lässt pro Haushalt und Rohtext nur einen händlerlosen Alias zu', () => {
     const out = psql(`
       begin;
       insert into households (id,name,slug)
@@ -91,13 +91,13 @@ describe.skipIf(!RUN)('Fremdschlüssel-Integrität (live)', () => {
       insert into products (id,household_id,canonical_name) values
         ('dddddddd-0000-0000-0000-000000000002','dddddddd-0000-0000-0000-000000000001','P1'),
         ('dddddddd-0000-0000-0000-000000000003','dddddddd-0000-0000-0000-000000000001','P2');
-      insert into product_aliases (id,product_id,merchant_id,raw_text_normalized)
-        values ('dddddddd-0000-0000-0000-000000000004','dddddddd-0000-0000-0000-000000000002',null,'TEST BUTTER XYZ FKGUARD');
+      insert into product_aliases (id,household_id,product_id,merchant_id,raw_text_normalized)
+        values ('dddddddd-0000-0000-0000-000000000004','dddddddd-0000-0000-0000-000000000001','dddddddd-0000-0000-0000-000000000002',null,'TEST BUTTER XYZ FKGUARD');
 
       do $$
       begin
-        insert into product_aliases (id,product_id,merchant_id,raw_text_normalized)
-          values ('dddddddd-0000-0000-0000-000000000005','dddddddd-0000-0000-0000-000000000003',null,'TEST BUTTER XYZ FKGUARD');
+        insert into product_aliases (id,household_id,product_id,merchant_id,raw_text_normalized)
+          values ('dddddddd-0000-0000-0000-000000000005','dddddddd-0000-0000-0000-000000000001','dddddddd-0000-0000-0000-000000000003',null,'TEST BUTTER XYZ FKGUARD');
       exception
         when unique_violation then
           null;

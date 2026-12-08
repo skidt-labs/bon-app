@@ -1,5 +1,6 @@
 import type { SessionUser } from '$lib/server/auth/session';
 import type { Rolle } from '$lib/server/haushalt/mitglieder';
+import { darf } from './faehigkeiten';
 
 export type Zugriffskontext = { haushaltId: string; nutzerId: string; rolle: Rolle };
 
@@ -9,17 +10,17 @@ export function kontextAus(user: SessionUser): Zugriffskontext {
 
 /**
  * Darf dieser Mensch diesen Bon in den Papierkorb legen, zurueckholen oder endgueltig
- * loeschen? Wer ihn hochgeladen hat, und der Verwalter (Entscheidung 27.09.2026). Sehen
+ * loeschen? Wer ihn hochgeladen hat, und Besitzer/Verwalter (Entscheidung 27.09.2026, Rollen 0.16.0). Sehen
  * allein genuegt nicht: ein geteilter Bon ist fuer alle im Haushalt sichtbar, gehoert aber
  * nicht allen.
  */
 export function darfBonVerwerfen(k: Zugriffskontext, uploadedBy: string): boolean {
-	return uploadedBy === k.nutzerId || k.rolle === 'verwalter';
+	return uploadedBy === k.nutzerId || darf(k, 'fremdeBonsVerwerfen');
 }
 
 /** Macht ueber das GETEILTE. Sagt nichts darueber, was jemand sieht. */
 export function darfGeteiltesVerwalten(k: Zugriffskontext): boolean {
-	return k.rolle === 'verwalter';
+	return darf(k, 'geteiltesVerwalten');
 }
 
 /**

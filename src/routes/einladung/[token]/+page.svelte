@@ -4,13 +4,17 @@
 
 	let { data, form } = $props();
 
-	const ROLLEN_TEXT: Record<string, string> = { verwalter: 'Verwalter', mitglied: 'Mitglied' };
+	const ROLLEN_TEXT: Record<string, string> = {
+		besitzer: 'Besitzer',
+		verwalter: 'Verwalter',
+		mitglied: 'Mitglied',
+		bon_scanner: 'Bon-Scanner'
+	};
 
 	const FEHLER_TEXT: Record<string, string> = {
 		abgelaufen: 'Diese Einladung ist abgelaufen — bitte um einen neuen Link.',
 		verbraucht: 'Diese Einladung wurde bereits eingelöst.',
-		'haushalt-nicht-leer':
-			'Dein aktueller Haushalt hat noch Bons, Töpfe oder weitere Mitglieder — du kannst ihn deshalb nicht verlassen. Erst müsste er leer sein.'
+		'schon-mitglied': 'Du bist schon Mitglied in diesem Haushalt.'
 	};
 </script>
 
@@ -25,9 +29,7 @@
 			<strong>{ROLLEN_TEXT[data.rolle] ?? data.rolle}</strong> beizutreten.
 		</p>
 		<p class="mt-2 text-xs text-gray-500">
-			Dein bisheriger Haushalt geht dabei verloren — das funktioniert nur, wenn er leer ist
-			(keine Bons, keine Töpfe, keine weiteren Mitglieder). Das ist normalerweise der Fall bei
-			einer frischen Anmeldung.
+			Deine bisherigen Haushalte bleiben. Oben in der App wechselst du zwischen ihnen.
 		</p>
 
 		{#if form?.ergebnis}

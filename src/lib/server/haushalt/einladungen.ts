@@ -1,5 +1,5 @@
 import { randomBytes, createHash } from 'node:crypto';
-import { and, count, eq, isNull, ne } from 'drizzle-orm';
+import { and, asc, count, eq, isNull, ne } from 'drizzle-orm';
 import { db } from '../db';
 import {
 	einladungen,
@@ -14,7 +14,9 @@ import {
 } from '../db/schema';
 import type { Zugriffskontext } from '../zugriff/kontext';
 import type { Rolle } from './mitglieder';
+import { darfRolleVergeben, KeineBerechtigung } from '../zugriff/faehigkeiten';
 import { verknuepfungLoesen } from '../matrix/links';
+import { offeneZurueckziehen } from '../zuordnung/sperren';
 import { loescheBilder } from '../storage/images';
 
 /** 7 Tage. Lang genug, um einen Link ueber einen Chat weiterzugeben, kurz genug, dass
@@ -31,11 +33,18 @@ export const STANDARD_LAUFZEIT_TAGE = 7;
 export const EINLADUNG_TOKEN_COOKIE = 'einladung_token';
 export const EINLADUNG_COOKIE_TTL_S = 10 * 60;
 
-/** Wird geworfen, wenn eine Aenderung den letzten Verwalter herabstufen oder entfernen wuerde. */
-export class LetzterVerwalter extends Error {
-	constructor() {
-		super('Der letzte Verwalter kann weder herabgestuft noch entfernt werden.');
-		this.name = 'LetzterVerwalter';
+/**
+ * Wird geworfen, wenn eine Aenderung eine Schutzregel verletzen wuerde (Entwurf 0.16.0):
+ * der letzte Besitzer, oder — ohne Besitzer — die letzte Leitung, bleibt.
+ */
+export class Schutzregel extends Error {
+	constructor(readonly grund: 'letzter-besitzer' | 'letzte-leitung') {
+		super(
+			grund === 'letzter-besitzer'
+				? 'Der letzte Besitzer kann weder zurückgestuft noch entfernt werden.'
+				: 'Der Haushalt braucht jemanden, der ihn leitet — die letzte Leitung kann nicht gehen.'
+		);
+		this.name = 'Schutzregel';
 	}
 }
 
@@ -78,7 +87,11 @@ export const HAUSHALT_TABELLEN_AUSGENOMMEN: Record<string, string> = {
 		'Kaskadiert beim Loeschen des Haushalts automatisch weg (onDelete: cascade) — ' +
 		'ein gespeicherter Bericht ist nur ein Filter ueber die Bons, Toepfe und Produkte DIESES ' +
 		'Haushalts. Ohne sie (sonst waere er nicht leer) zeigt er nichts und ist in Sekunden neu ' +
-		'angelegt; ihn zu zaehlen, sperrte das Einloesen ohne einen Grund, den die Meldung nennt.'
+		'angelegt; ihn zu zaehlen, sperrte das Einloesen ohne einen Grund, den die Meldung nennt.',
+	// 0.16.0 (Migration 0037): die Spalte steht nur fuer die Eindeutigkeit je Haushalt da.
+	product_aliases:
+		'Jede Regel haengt an einem Produkt DESSELBEN Haushalts, und Produkte werden gezaehlt — ' +
+		'gibt es eine Regel, ist der Haushalt schon ueber sein Produkt nicht leer.'
 };
 
 /**
@@ -99,17 +112,26 @@ export function istEinloesbar(
 	return 'ok';
 }
 
+const LEITUNG: ReadonlySet<Rolle> = new Set(['besitzer', 'verwalter']);
+
 /**
- * Der letzte Verwalter darf nicht gehen und sich nicht herabstufen. Sonst stuende ein
- * Haushalt ohne Verwalter da — niemand koennte ihn je wieder oeffnen, und es gaebe
- * keinen Weg zurueck ausser an der Datenbank vorbei.
+ * Die beiden Schutzregeln (Entwurf 0.16.0, „Rollen“), rein:
+ *   1. Gab es Besitzer und danach keinen mehr → 'letzter-besitzer'.
+ *   2. Gab es jemanden mit Besitzer- oder Verwalterrolle und danach niemanden → 'letzte-leitung'.
+ * `neueRolle: null` heisst entfernen. Ein Haushalt ohne Besitzer ist erlaubt (Regel 1 greift
+ * dann nicht), einer ohne jede Leitung nicht — sonst koennte ihn niemand mehr verwalten.
  */
-export function letzterVerwalter(
+export function schutzVerletzt(
 	mitglieder: { userId: string; rolle: Rolle }[],
-	userId: string
-): boolean {
-	const verwalter = mitglieder.filter((m) => m.rolle === 'verwalter');
-	return verwalter.length === 1 && verwalter[0].userId === userId;
+	aenderung: { userId: string; neueRolle: Rolle | null }
+): 'letzter-besitzer' | 'letzte-leitung' | null {
+	const nachher = mitglieder.flatMap((m) =>
+		m.userId !== aenderung.userId ? [m.rolle] : aenderung.neueRolle === null ? [] : [aenderung.neueRolle]
+	);
+	const vorher = mitglieder.map((m) => m.rolle);
+	if (vorher.includes('besitzer') && !nachher.includes('besitzer')) return 'letzter-besitzer';
+	if (vorher.some((r) => LEITUNG.has(r)) && !nachher.some((r) => LEITUNG.has(r))) return 'letzte-leitung';
+	return null;
 }
 
 /**
@@ -122,6 +144,7 @@ export async function einladungErzeugen(
 	rolle: Rolle,
 	tage: number = STANDARD_LAUFZEIT_TAGE
 ): Promise<{ token: string; laeuftAbAm: Date }> {
+	if (!darfRolleVergeben(k, rolle)) throw new KeineBerechtigung();
 	const token = randomBytes(32).toString('base64url');
 	const laeuftAbAm = new Date(Date.now() + tage * 24 * 60 * 60 * 1000);
 	await db.insert(einladungen).values({
@@ -165,37 +188,62 @@ export async function einladungPruefen(
 	return { householdId: zeile.householdId, haushaltsname: zeile.haushaltsname, rolle: zeile.rolle };
 }
 
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
 /**
- * Eine Einladung einloesen: der Nutzer verlaesst seinen bisherigen Haushalt und wird
- * Mitglied des Haushalts hinter dem Token.
+ * Ist dieser Haushalt leer — keine Bons, Toepfe, Topf-Kategorien, Produkte und keine
+ * Mitglieder ausser `ohneUserId`? Grundlage fuer das Aufloesen beim Einloesen und fuer
+ * „Haushalt loeschen“ (haushalt.ts). Die Liste der Tabellen bewacht
+ * HAUSHALT_TABELLEN_GEZAEHLT samt Vollstaendigkeitstest.
+ */
+export async function haushaltIstLeer(tx: Pick<typeof db, 'select'>, haushaltId: string, ohneUserId?: string): Promise<boolean> {
+	const zaehle = async (q: Promise<{ n: number }[]>) => (await q)[0].n;
+	const mitglieder = await zaehle(
+		tx
+			.select({ n: count() })
+			.from(householdMembers)
+			.where(
+				ohneUserId
+					? and(eq(householdMembers.householdId, haushaltId), ne(householdMembers.userId, ohneUserId))
+					: eq(householdMembers.householdId, haushaltId)
+			)
+	);
+	const [bons, toepfe, topfKategorien, produkte] = await Promise.all([
+		zaehle(tx.select({ n: count() }).from(receipts).where(eq(receipts.householdId, haushaltId))),
+		zaehle(tx.select({ n: count() }).from(budgets).where(eq(budgets.householdId, haushaltId))),
+		zaehle(tx.select({ n: count() }).from(budgetKategorien).where(eq(budgetKategorien.householdId, haushaltId))),
+		zaehle(tx.select({ n: count() }).from(products).where(eq(products.householdId, haushaltId)))
+	]);
+	return mitglieder + bons + toepfe + topfKategorien + produkte === 0;
+}
+
+/** Gab es fuer diesen Haushalt je eine Einladung (offen, verbraucht oder abgelaufen)? */
+async function hatteEinladungen(tx: Pick<typeof db, 'select'>, haushaltId: string): Promise<boolean> {
+	const [z] = await tx.select({ id: einladungen.id }).from(einladungen).where(eq(einladungen.householdId, haushaltId)).limit(1);
+	return z !== undefined;
+}
+
+/**
+ * Eine Einladung einloesen: der Nutzer wird ZUSAETZLICH Mitglied des Haushalts hinter dem
+ * Token (seit 0.16.0; vorher zog er um).
  *
- * Laeuft in EINER Transaktion, in dieser Reihenfolge:
- *   1. Die Einladungszeile per FOR UPDATE sperren — ein zweiter, fast gleichzeitiger
- *      Klick auf denselben Link wartet hier auf den Commit dieser Transaktion und
- *      sieht danach `eingeloest_am` gesetzt, statt beide Klicks durch dieselbe Pruefung
- *      kommen und die Mitgliedschaft zweimal umhaengen zu lassen.
+ * Laeuft in EINER Transaktion:
+ *   1. Einladungszeile per FOR UPDATE sperren — ein zweiter, fast gleichzeitiger Klick
+ *      wartet und sieht danach `eingeloest_am` gesetzt.
  *   2. `istEinloesbar` pruefen.
- *   3. Den ALTEN Haushalt des Einloesenden bewerten: hat er noch Bons, Toepfe oder
- *      WEITERE Mitglieder, aendert diese Funktion NICHTS und meldet
- *      'haushalt-nicht-leer' — lieber eine klare Absage als ein stiller Datenverlust.
- *      Das deckt nebenbei die Letzter-Verwalter-Regel fuer GENAU DIESEN Weg mit ab, ganz
- *      ohne eigene Rollen-Abfrage: haette der alte Haushalt noch ein weiteres Mitglied,
- *      waere ER es, der nach diesem Auszug ohne Verwalter dastuende, liesse man den
- *      Auszug zu — 'haushalt-nicht-leer' verhindert genau das. Nur wenn der Einloesende
- *      der EINZIGE Bewohner ist (der Normalfall: frisch angemeldet, eigener leerer
- *      Haushalt, dann eingeladen), loest sich der alte Haushalt komplett auf, und die
- *      Frage "wer verwaltet ihn danach" stellt sich nicht mehr.
- *   4. Mitgliedschaft umhaengen und den alten Haushalt loeschen.
+ *   3. Schon Mitglied → 'schon-mitglied', die Einladung bleibt unverbraucht (Entwurf).
+ *   4. Frisch Angemeldeter — genau EINE Mitgliedschaft, und dieser Haushalt ist leer, nur
+ *      seiner und hatte nie eine Einladung: der automatisch angelegte Haushalt wird aufgeloest, die neue
+ *      Mitgliedschaft ist Standard. Sonst bleibt alles, die neue ist nicht Standard.
  *   5. Einladung entwerten.
  *
  * Ein unbekannter Token bekommt dieselbe Antwort wie ein abgelaufener ('abgelaufen'):
- * beides heisst fuer den Aufrufer "besorg dir eine neue Einladung", eine eigene Meldung
- * fuer "unbekannt" wuerde nur verraten, dass geraten wurde.
+ * eine eigene Meldung fuer "unbekannt" wuerde nur verraten, dass geraten wurde.
  */
 export async function einladungEinloesen(
 	token: string,
 	userId: string
-): Promise<'ok' | 'abgelaufen' | 'verbraucht' | 'haushalt-nicht-leer'> {
+): Promise<'ok' | 'abgelaufen' | 'verbraucht' | 'schon-mitglied'> {
 	const jetzt = new Date();
 	return db.transaction(async (tx) => {
 		const [zeile] = await tx
@@ -208,62 +256,28 @@ export async function einladungEinloesen(
 		const stand = istEinloesbar(zeile, jetzt);
 		if (stand !== 'ok') return stand;
 
-		const [alt] = await tx
+		const bisher = await tx
 			.select({ householdId: householdMembers.householdId })
 			.from(householdMembers)
-			.where(eq(householdMembers.userId, userId));
-		// Kann laut validateSession nicht vorkommen (jeder angemeldete Nutzer hat eine
-		// Mitgliedschaft) — trotzdem kein stiller Rueckfall, sondern ein lauter Fehler.
-		if (!alt) throw new Error(`Nutzer ${userId} hat keine Mitgliedschaft — kann keine Einladung einloesen`);
-		const altesHaushaltId = alt.householdId;
+			.where(eq(householdMembers.userId, userId))
+			.for('update');
+		if (bisher.some((m) => m.householdId === zeile.householdId)) return 'schon-mitglied';
 
-		const [{ n: weitereMitglieder }] = await tx
-			.select({ n: count() })
-			.from(householdMembers)
-			.where(and(eq(householdMembers.householdId, altesHaushaltId), ne(householdMembers.userId, userId)));
-		const [{ n: bons }] = await tx
-			.select({ n: count() })
-			.from(receipts)
-			// ABSICHTLICH ohne sichtbareBons(): hier wird gezaehlt, ob der Haushalt LEER ist,
-			// nicht, was der Anfragende sehen darf. Ein privater Bon eines anderen Mitglieds
-			// macht den Haushalt genauso wenig leer wie ein geteilter — wuerde er hier
-			// uebersehen, loeschte das Einloesen einer Einladung fremde Daten mit.
-			.where(eq(receipts.householdId, altesHaushaltId));
-		const [{ n: toepfe }] = await tx
-			.select({ n: count() })
-			.from(budgets)
-			.where(eq(budgets.householdId, altesHaushaltId));
-		const [{ n: topfKategorien }] = await tx
-			.select({ n: count() })
-			.from(budgetKategorien)
-			.where(eq(budgetKategorien.householdId, altesHaushaltId));
-		// Review-Befund Fix-Runde 1: fehlte hier. Ein Haushalt mit null Bons, null
-		// Toepfen, null weiteren Mitgliedern, aber einem gewachsenen Produktkatalog
-		// (products.household_id, onDelete cascade) galt als "leer" und haette den
-		// Katalog beim Loeschen des Haushalts stillschweigend mitgerissen.
-		const [{ n: produkte }] = await tx
-			.select({ n: count() })
-			.from(products)
-			.where(eq(products.householdId, altesHaushaltId));
-
-		if (weitereMitglieder > 0 || bons > 0 || toepfe > 0 || topfKategorien > 0 || produkte > 0) {
-			return 'haushalt-nicht-leer';
+		let standard = bisher.length === 0;
+		// Aufgeloest wird nur der AUTOMATISCH angelegte Haushalt (Erstanmeldung): leer UND nie
+		// eine Einladung. Ein vom Betreiber oder per Einladung entstandener Haushalt hat immer
+		// mindestens eine — er bleibt, auch wenn er noch leer ist (Abschlusspruefung C1: sonst
+		// verschwand beim Einspielen ein frischer Haushalt samt offener Einladungen).
+		if (
+			bisher.length === 1 &&
+			!(await hatteEinladungen(tx, bisher[0].householdId)) &&
+			(await haushaltIstLeer(tx, bisher[0].householdId, userId))
+		) {
+			await tx.delete(households).where(eq(households.id, bisher[0].householdId));
+			standard = true;
 		}
 
-		// Beide Spalten umhaengen: household_members UND das (bis Aufgabe 7 noch
-		// lebende) users.household_id. Nicht nur der in household.ts dokumentierten
-		// Deckungsgleichheit wegen — ohne dieses Update zeigte users.household_id
-		// weiter auf den alten Haushalt, und dessen Fremdschluessel (NOT NULL, kein ON
-		// DELETE) liesse die Loeschung gleich darunter mit einem Datenbankfehler
-		// scheitern.
-		await tx
-			.update(householdMembers)
-			.set({ householdId: zeile.householdId, rolle: zeile.rolle })
-			.where(eq(householdMembers.userId, userId));
-
-		// Der alte Haushalt ist jetzt leer — die letzte Referenz war die eben umgehaengte
-		// Mitgliedschaft.
-		await tx.delete(households).where(eq(households.id, altesHaushaltId));
+		await tx.insert(householdMembers).values({ householdId: zeile.householdId, userId, rolle: zeile.rolle, standard });
 
 		await tx
 			.update(einladungen)
@@ -274,91 +288,87 @@ export async function einladungEinloesen(
 	});
 }
 
+async function mitgliederGesperrt(tx: Tx, haushaltId: string) {
+	return tx
+		.select({ userId: householdMembers.userId, rolle: householdMembers.rolle })
+		.from(householdMembers)
+		.where(eq(householdMembers.householdId, haushaltId))
+		.for('update');
+}
+
 /**
  * Die Rolle eines Mitglieds im eigenen Haushalt aendern. Scoped auf `k.haushaltId`:
  * `zielUserId` muss im selben Haushalt sein wie der Aufrufer, sonst wirft die Funktion
  * `MitgliedNichtGefunden` statt eine Aenderung vorzutaeuschen, die nicht stattfand.
  *
- * Lesen (Letzter-Verwalter-Pruefung), Pruefen und Schreiben laufen in EINER Transaktion
+ * Lesen (Schutzregeln), Pruefen und Schreiben laufen in EINER Transaktion
  * mit `FOR UPDATE` auf allen Mitgliedszeilen des Haushalts. Review-Befund Fix-Runde 1:
  * ohne die Sperre koennten zwei Verwalter, die sich GLEICHZEITIG gegenseitig herabstufen,
  * beide auf demselben (in diesem Moment noch gueltigen) "es gibt ja noch einen zweiten"
  * lesen und beide schreiben — der Haushalt stuende danach ohne Verwalter da, genau der
- * Zustand, den letzterVerwalter() verhindern soll. Mit der Sperre serialisiert Postgres
+ * Zustand, den schutzVerletzt() verhindern soll. Mit der Sperre serialisiert Postgres
  * die beiden Versuche: der zweite liest nach dem Commit des ersten neu und sieht dann
  * korrekt "ich bin der letzte".
  */
 export async function rolleSetzen(k: Zugriffskontext, zielUserId: string, rolle: Rolle): Promise<void> {
 	await db.transaction(async (tx) => {
-		const mitglieder = await tx
-			.select({ userId: householdMembers.userId, rolle: householdMembers.rolle })
-			.from(householdMembers)
-			.where(eq(householdMembers.householdId, k.haushaltId))
-			.for('update');
+		const mitglieder = await mitgliederGesperrt(tx, k.haushaltId);
+		const ziel = mitglieder.find((m) => m.userId === zielUserId);
+		if (!ziel) throw new MitgliedNichtGefunden();
+		// Wer jemanden von Rolle X auf Rolle Y setzt, muss beide vergeben duerfen: ein
+		// Verwalter stuft weder einen anderen Verwalter zurueck noch ernennt er einen.
+		if (!darfRolleVergeben(k, ziel.rolle) || !darfRolleVergeben(k, rolle)) throw new KeineBerechtigung();
+		const grund = schutzVerletzt(mitglieder, { userId: zielUserId, neueRolle: rolle });
+		if (grund) throw new Schutzregel(grund);
 
-		if (rolle !== 'verwalter' && letzterVerwalter(mitglieder, zielUserId)) throw new LetzterVerwalter();
-
-		const [betroffen] = await tx
+		await tx
 			.update(householdMembers)
 			.set({ rolle })
-			.where(and(eq(householdMembers.userId, zielUserId), eq(householdMembers.householdId, k.haushaltId)))
-			.returning({ id: householdMembers.id });
-		if (!betroffen) throw new MitgliedNichtGefunden();
+			.where(and(eq(householdMembers.userId, zielUserId), eq(householdMembers.householdId, k.haushaltId)));
 	});
 }
 
 /**
- * Ein Mitglied aus dem eigenen Haushalt entfernen.
+ * Ein Mitglied aus dem eigenen Haushalt entfernen. Berechtigt ist, wer die Rolle des Ziels
+ * vergeben darf (Verwalter: Mitglied und Bon-Scanner; Besitzer: alle). Die Arbeit macht
+ * `mitgliedschaftBeenden` — dort stehen Schutzregeln, Privates, Matrix und Standard.
  *
- * Macht heute DREI Dinge: offene Matrix-Kopplungscodes des Mitglieds loeschen, die
- * bestehende Matrix-Verknuepfung loesen und die Mitgliedschaft entfernen. Der
- * urspruengliche Plan sah dazwischen zwei weitere Schritte vor —
- * private Bons und private Toepfe des Mitglieds loeschen —, aber "privat" ist erst ab
- * Aufgabe 5/6 ueberhaupt eine Spalte (`sichtbarkeit`/`eigentuemer_id`). Ohne sie waere
- * jede Loeschung hier eine Vermutung darueber, was privat heisst, mit dem Risiko,
- * GETEILTE Daten des Haushalts zu loeschen. Sobald Aufgabe 5 die Spalten hat, gehoeren
- * die beiden Loeschungen GENAU HIER hin, vor dem Entfernen der Mitgliedschaft.
- *
- * Review-Befund Fix-Runde 2: die Matrix-Verknuepfung wurde vorher NICHT geloest — ein
- * entferntes Mitglied konnte per Matrix weiter Bons in den alten Haushalt einschleusen,
- * weil `nutzerZuMatrixId()` ueber `users.household_id` aufloest, das hier unveraendert
- * blieb. `verknuepfungLoesen()` uebernimmt keine Bons, sie schliesst nur den Weg (siehe
- * dort) — genau das soll hier zusaetzlich zur Mitgliedschaft passieren, nicht mehr.
- *
- * Befund R02 (Fix-Runde 3, Schicht 1 von 3): Fix-Runde 2 hat einen Weg offen gelassen —
- * ein Mitglied, das sich VOR seinem Ausschluss einen Matrix-Kopplungscode erzeugt hat
- * (`codeAnlegen()`, 10 Minuten gueltig), konnte sich damit NACH `mitgliedEntfernen()`
- * innerhalb der Gueltigkeit erneut koppeln. Deshalb werden hier zusaetzlich die NOCH
- * NICHT eingeloesten Codes des Betroffenen geloescht — in DERSELBEN Transaktion wie
- * Mitgliedschaft und Verknuepfung, sonst koennte ein Code genau in der Luecke
- * dazwischen noch eingeloest werden. Nur `usedAt IS NULL`: ein bereits verbrauchter
- * Code ist ohnehin nicht erneut einloesbar (siehe pairing.ts) und kein Datum, dessen
- * Verlust zaehlt. Schicht 2 (`codeEinloesen()` prueft Mitgliedschaft) und Schicht 3
- * (`nutzerZuMatrixId()` loest ueber `household_members` auf) sichern denselben Weg
- * zusaetzlich ab, falls ein Code hier trotzdem uebersehen wuerde.
- *
- * Der Nutzerdatensatz bleibt in jedem Fall bestehen: geteilte Bons verweisen ueber
- * `uploaded_by` und `confirmed_by` weiter auf ihn. `users.household_id` bleibt bewusst
- * auf dem alten Haushalt stehen, bis sich der Nutzer neu anmeldet — dann greift
- * `mitgliedschaftWiederherstellen()` in auth/callback (siehe household.ts) und setzt
- * einen frischen, eigenen Haushalt.
+ * Der Nutzerdatensatz bleibt bestehen: geteilte Bons verweisen ueber `uploaded_by` und
+ * `confirmed_by` weiter auf ihn. Ohne jede Mitgliedschaft greift bei der naechsten
+ * Anmeldung `mitgliedschaftWiederherstellen()` (household.ts).
  *
  * Lesen, Pruefen und Schreiben laufen in EINER Transaktion mit `FOR UPDATE` auf allen
- * Mitgliedszeilen des Haushalts — derselbe Wettlauf und derselbe Schutz wie in
- * rolleSetzen (siehe dort): zwei Verwalter, die sich gleichzeitig gegenseitig entfernen,
- * duerfen sich nicht beide auf denselben veralteten Stand verlassen koennen. Scoped auf
- * `k.haushaltId`: `zielUserId` muss im selben Haushalt sein, sonst wirft die Funktion
- * `MitgliedNichtGefunden` statt ein Entfernen vorzutaeuschen, das nicht stattfand.
+ * Mitgliedszeilen des Haushalts — zwei Besitzer, die sich gleichzeitig gegenseitig
+ * entfernen, duerfen sich nicht beide auf denselben veralteten Stand verlassen.
  */
 export async function mitgliedEntfernen(k: Zugriffskontext, zielUserId: string): Promise<void> {
+	await mitgliedschaftBeenden(k.haushaltId, zielUserId, (zielRolle) => {
+		if (!darfRolleVergeben(k, zielRolle)) throw new KeineBerechtigung();
+	});
+}
+
+/**
+ * Gemeinsamer Kern von `mitgliedEntfernen` und `austreten` (haushalt.ts): Schutzregeln
+ * pruefen, Privates loeschen, Mitgliedschaft entfernen. `erlaubt` prueft die Berechtigung
+ * an der Rolle des Ziels und wirft, wenn sie fehlt.
+ *
+ * Seit 0.16.0 kann der Mensch weitere Haushalte haben. Dann bleiben seine Matrix-Kopplung
+ * und offene Kopplungscodes stehen (der Bot liefert in die uebrigen Haushalte), und war
+ * die beendete Mitgliedschaft sein Standard, wird die aelteste verbliebene Standard.
+ */
+export async function mitgliedschaftBeenden(
+	haushaltId: string,
+	zielUserId: string,
+	erlaubt: (zielRolle: Rolle) => void
+): Promise<void> {
 	let bilder: string[] = [];
 	await db.transaction(async (tx) => {
-		const mitglieder = await tx
-			.select({ userId: householdMembers.userId, rolle: householdMembers.rolle })
-			.from(householdMembers)
-			.where(eq(householdMembers.householdId, k.haushaltId))
-			.for('update');
-		if (letzterVerwalter(mitglieder, zielUserId)) throw new LetzterVerwalter();
+		const mitglieder = await mitgliederGesperrt(tx, haushaltId);
+		const ziel = mitglieder.find((m) => m.userId === zielUserId);
+		if (!ziel) throw new MitgliedNichtGefunden();
+		erlaubt(ziel.rolle);
+		const grund = schutzVerletzt(mitglieder, { userId: zielUserId, neueRolle: null });
+		if (grund) throw new Schutzregel(grund);
 
 		/*
 		 * Privates geht mit dem Menschen, Geteiltes bleibt beim Haushalt.
@@ -372,53 +382,59 @@ export async function mitgliedEntfernen(k: Zugriffskontext, zielUserId: string):
 		 * Die BILDER werden hier nur eingesammelt, nicht geloescht: ein Rollback holt eine
 		 * geloeschte Datei nicht zurueck. Entfernt werden sie nach dem Commit.
 		 */
+		const privat = and(eq(receipts.householdId, haushaltId), eq(receipts.uploadedBy, zielUserId), eq(receipts.sichtbarkeit, 'privat'));
+		// R2a: auch private Bons koennen Positionen an einen verbundenen Haushalt abgeschickt haben —
+		// wie beim Papierkorb: offene Eingaenge dort zurueck, angenommene bleiben eigenstaendig.
+		for (const b of await tx.select({ id: receipts.id }).from(receipts).where(privat)) await offeneZurueckziehen(tx, b.id);
 		const privateBons = await tx
 			.delete(receipts)
-			.where(
-				and(
-					eq(receipts.householdId, k.haushaltId),
-					eq(receipts.uploadedBy, zielUserId),
-					eq(receipts.sichtbarkeit, 'privat')
-				)
-			)
+			.where(privat)
 			.returning({
 				imagePath: receipts.imagePath,
 				thumbPath: receipts.thumbPath,
 				originalImagePath: receipts.originalImagePath,
-				originalThumbPath: receipts.originalThumbPath
+				originalThumbPath: receipts.originalThumbPath,
+				pdfPath: receipts.pdfPath
 			});
-		// Auch das Original eines bearbeiteten Bons (bons/bild.ts).
 		bilder = privateBons.flatMap((b) =>
-			[b.imagePath, b.thumbPath, b.originalImagePath, b.originalThumbPath].filter((p): p is string => p !== null)
+			[b.imagePath, b.thumbPath, b.originalImagePath, b.originalThumbPath, b.pdfPath].filter((p): p is string => typeof p === 'string')
 		);
 
 		await tx
 			.delete(budgets)
 			.where(
 				and(
-					eq(budgets.householdId, k.haushaltId),
+					eq(budgets.householdId, haushaltId),
 					eq(budgets.eigentuemerId, zielUserId),
 					eq(budgets.sichtbarkeit, 'privat')
 				)
 			);
 
-		const [betroffen] = await tx
+		const [weg] = await tx
 			.delete(householdMembers)
-			.where(and(eq(householdMembers.userId, zielUserId), eq(householdMembers.householdId, k.haushaltId)))
-			.returning({ id: householdMembers.id });
-		if (!betroffen) throw new MitgliedNichtGefunden();
+			.where(and(eq(householdMembers.userId, zielUserId), eq(householdMembers.householdId, haushaltId)))
+			.returning({ standard: householdMembers.standard });
 
-		// NACH der Mitgliedschaft: eine geworfene MitgliedNichtGefunden soll weder die
-		// Verknuepfung loesen noch Codes loeschen, wenn ohnehin nichts entfernt wurde.
-		// Befund R02, Schicht 1: offene Codes VOR der Verknuepfung raeumen — beides in
-		// derselben Transaktion, die Reihenfolge der beiden untereinander ist ohne
-		// Belang.
-		await tx
-			.delete(matrixPairingCodes)
-			.where(and(eq(matrixPairingCodes.userId, zielUserId), isNull(matrixPairingCodes.usedAt)));
-		await verknuepfungLoesen(tx, zielUserId);
+		const [aelteste] = await tx
+			.select({ id: householdMembers.id })
+			.from(householdMembers)
+			.where(eq(householdMembers.userId, zielUserId))
+			.orderBy(asc(householdMembers.beigetretenAm))
+			.limit(1);
+		if (aelteste && weg.standard) {
+			await tx.update(householdMembers).set({ standard: true }).where(eq(householdMembers.id, aelteste.id));
+		}
+		if (!aelteste) {
+			// Befund R02 (Fix-Runde 3, Schicht 1 von 3): offene Kopplungscodes in DERSELBEN
+			// Transaktion wie die Mitgliedschaft loeschen, sonst koennte ein vor dem
+			// Ausschluss erzeugter Code in der Luecke noch eingeloest werden. Schicht 2
+			// (`codeEinloesen()`) und 3 (`nutzerZuMatrixId()`) sichern zusaetzlich ab.
+			await tx
+				.delete(matrixPairingCodes)
+				.where(and(eq(matrixPairingCodes.userId, zielUserId), isNull(matrixPairingCodes.usedAt)));
+			await verknuepfungLoesen(tx, zielUserId);
+		}
 	});
-	// Erst jetzt, nach dem Commit: siehe Kommentar oben.
 	await loescheBilder(bilder);
 }
 

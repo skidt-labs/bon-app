@@ -28,7 +28,7 @@
  * Indirektion (z. B. `const { receipts } = schema;`, NACHDEM `schema` per
  * Sternchen-Import kam). Das ist ein Text-Scan, kein Typchecker.
  */
-const VERBOTEN = ['receipts', 'receiptItems', 'budgets', 'budgetBetraege', 'budgetKategorien'];
+const VERBOTEN = ['receipts', 'receiptItems', 'budgets', 'budgetBetraege', 'budgetKategorien', 'haushaltVerbindungen', 'zuordnungen'];
 
 // import { … } / import type { … } / export { … } / export type { … } aus dem Schema.
 const BENANNT = /(?:import|export)\s+(?:type\s+)?\{([^}]*)\}\s*from\s*['"]\$lib\/server\/db\/schema['"]/gs;

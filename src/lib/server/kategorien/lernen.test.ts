@@ -5,16 +5,30 @@ const mocks = vi.hoisted(() => ({
 	/** Was die Suche nach einem vorhandenen Produkt liefert. */
 	vorhandenesProdukt: [] as { id: string }[],
 	produktId: 'produkt-1' as string | null,
-	wirft: null as Error | null
+	wirft: null as Error | null,
+	updateCalls: [] as { tabelle: unknown; set: unknown }[]
 }));
 
 vi.mock('$lib/server/db', () => ({
 	db: {
 		select: () => ({ from: () => ({ where: () => ({ limit: () => Promise.resolve(mocks.vorhandenesProdukt) }) }) }),
+		update: (tabelle: unknown) => ({
+			set: (set: unknown) => ({
+				where: () => {
+					mocks.updateCalls.push({ tabelle, set });
+					return Promise.resolve();
+				}
+			})
+		}),
 		insert: (tabelle: unknown) => ({
 			values: (values: unknown) => {
 				const eintrag = { tabelle, values, konflikt: null as unknown };
 				const kette = {
+					onConflictDoNothing: (k: unknown) => {
+						eintrag.konflikt = { nichts: k ?? true };
+						mocks.insertCalls.push(eintrag);
+						return Promise.resolve();
+					},
 					onConflictDoUpdate: (k: unknown) => {
 						eintrag.konflikt = k;
 						mocks.insertCalls.push(eintrag);
@@ -42,7 +56,8 @@ const basis = {
 	householdId: 'haushalt-1',
 	merchantId: 'haendler-1',
 	rawText: 'BIO MILCH 1L',
-	categoryId: 'kategorie-1'
+	categoryId: 'kategorie-1',
+	ueberschreiben: true
 };
 
 describe('lerneAusKorrektur', () => {
@@ -51,6 +66,7 @@ describe('lerneAusKorrektur', () => {
 		mocks.vorhandenesProdukt = [];
 		mocks.produktId = 'produkt-1';
 		mocks.wirft = null;
+		mocks.updateCalls.length = 0;
 	});
 
 	it('legt Produkt und Alias an und normalisiert den Rohtext', async () => {
@@ -107,6 +123,27 @@ describe('lerneAusKorrektur', () => {
 		expect(mocks.insertCalls.some((c) => c.tabelle === products)).toBe(false);
 		const alias = mocks.insertCalls.find((c) => c.tabelle === productAliases);
 		expect((alias?.values as { productId: string }).productId).toBe('produkt-alt');
+	});
+
+	it('Hand-Änderung (ueberschreiben) setzt die Kategorie des vorhandenen Produkts um', async () => {
+		mocks.vorhandenesProdukt = [{ id: 'produkt-alt' }];
+		await lerneAusKorrektur(basis);
+		expect(mocks.updateCalls).toEqual([{ tabelle: products, set: { defaultCategoryId: 'kategorie-1' } }]);
+	});
+
+	it('Bestätigen ohne Änderung lässt Produkt und vorhandene Regel stehen', async () => {
+		mocks.vorhandenesProdukt = [{ id: 'produkt-alt', kategorie: 'kategorie-1' } as { id: string }];
+		await lerneAusKorrektur({ ...basis, ueberschreiben: false });
+		expect(mocks.updateCalls).toHaveLength(0);
+		const alias = mocks.insertCalls.find((c) => c.tabelle === productAliases);
+		expect(alias?.konflikt).toMatchObject({ nichts: expect.anything() });
+	});
+
+	it('Bestätigen ohne Änderung legt keine Regel an, die auf ein Produkt mit ANDERER Kategorie zeigt', async () => {
+		mocks.vorhandenesProdukt = [{ id: 'produkt-alt', kategorie: 'kategorie-anders' } as { id: string }];
+		await lerneAusKorrektur({ ...basis, ueberschreiben: false });
+		expect(mocks.insertCalls.some((c) => c.tabelle === productAliases)).toBe(false);
+		expect(mocks.updateCalls).toHaveLength(0);
 	});
 
 	it('lernt nichts aus einem leeren Rohtext', async () => {

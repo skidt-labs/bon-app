@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { reihen, reiheVon, randBetrag, ortImBild, type Kasten } from './reihen';
+import { reihen, reiheVon, randBetrag, ortImBild, modellText, type Kasten } from './reihen';
+import { GRAD, gedrehterBon } from './neigung.testhilfe';
 
 /** Ein Kasten wie von PaddleOCR: Text und Rahmen [x, y, Breite, Hoehe]. */
 const k = (text: string, x: number, y: number, w = 60, h = 20): Kasten => ({ text, box: [x, y, w, h] });
@@ -108,5 +109,27 @@ describe('ortImBild', () => {
 	it('vergleicht ohne Vorzeichen', () => {
 		expect(ortImBild(bon, -25)).toBe('rand');
 		expect(ortImBild(bon, 25)).toBe('rand');
+	});
+});
+
+describe('modellText', () => {
+	it('schreibt je Bon-Zeile die Kaesten links nach rechts, Zeilen von oben nach unten', () => {
+		expect(modellText(bon)).toBe('MILCH 1,5%  1,09  A\n2 x 1,29  2,58  B\nPFAND  0,25-');
+	});
+
+	it('setzt Kaesten in anderer Reihenfolge an ihren Platz', () => {
+		expect(modellText([bon[1], bon[2], bon[0]])).toBe('MILCH 1,5%  1,09  A');
+	});
+
+	it('haelt bei einem 3° schiefen Bon Name und Preis in einer Zeile', () => {
+		const zeilen = modellText(gedrehterBon(3 * GRAD)).split('\n');
+		expect(zeilen).toHaveLength(6);
+		expect(zeilen[0]).toBe('BUTTER  1,09');
+		expect(zeilen[5]).toBe('APFEL  6,09');
+	});
+
+	it('haengt Kaesten ohne Rahmen in ihrer Reihenfolge an; leer bleibt leer', () => {
+		expect(modellText([{ text: 'OHNE' }, bon[0]])).toBe('MILCH 1,5%\nOHNE');
+		expect(modellText([])).toBe('');
 	});
 });

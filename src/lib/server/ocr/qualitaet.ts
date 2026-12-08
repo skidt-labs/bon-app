@@ -146,6 +146,41 @@ export type OcrQualitaet = {
   ueberhangGroessterBetrag: number | null;
 };
 
+/**
+ * Eine ZWEITE Lesart der Betraege, nur fuer den Ueberhang.
+ *
+ * Gemessen am 08.12.2026 (Erkennung optimieren) an den Bons, die an „ein einzelner Betrag
+ * ueberragt alle uebrigen“ scheiterten — alle drei waren lesbar:
+ *  - PaddleOCR klebt das Steuerkennzeichen an den Preis („2,49A“, „1,10AW“). `BETRAG_REGEX`
+ *    verlangt danach eine Wortgrenze und ueberging diese Preise; uebrig blieb die Endsumme
+ *    gegen ein paar Reste. Getrennt wird wie in `reihen.ts` (`kastenText`).
+ *  - Der Kartenzahlungs-Fuss druckt „AS-Zeit 11.11. 0007500“. Der Datumsrest „11.11.“ hat
+ *    kein Jahr, `DATUM_REGEX` erkennt ihn nicht, und er galt als Betrag von 11,11. Ein Preis
+ *    endet nie mit einem Punkt — „TT.MM.“ faellt in dieser Lesart weg.
+ * Nur als zweite Lesart, nicht als Ersatz: an zwei lesbaren Bons des Pruefsatzes brachte das
+ * Abtrennen OCR-Klebereste als riesige Betraege herein („…b690,41A“ → 690,41) und haette sie
+ * abgewiesen. Ein Fragment ueberhaengt in BEIDEN Lesarten — ihm fehlen die Positionen, nicht
+ * die Lesart. `anzahlBetraege` und „groesster Betrag mehrfach“ bleiben, wie sie gemessen sind.
+ */
+function betraegeMitAbgetrenntemKennzeichen(text: string): number[] {
+  return betraegeInCent(
+    text
+      .replace(/(?<![\d.,])\d{1,2}\.\d{1,2}\.(?![\d.,])/g, ' ')
+      .replace(/(\d\s*[.,]\s*\d{2})(?=(?:[A-C]W?|EUR)\b)/g, '$1 ')
+  );
+}
+
+/** Groesster Betrag geteilt durch die Summe aller uebrigen; `null` ohne Betraege. */
+function ueberhang(werte: number[]): number | null {
+  if (werte.length === 0) return null;
+  const groesster = Math.max(...werte);
+  const uebrige = werte.reduce((a, b) => a + b, 0) - groesster;
+  // Ein einziger Betrag ohne jeden anderen ist der Grenzfall dieser Regel: dann gibt es
+  // nichts, wogegen sich der Ueberhang messen liesse. Er gilt als beherrschend —
+  // Unendlich statt einer Division durch null.
+  return uebrige > 0 ? groesster / uebrige : Number.POSITIVE_INFINITY;
+}
+
 export function pruefeOcrQualitaet(text: string): OcrQualitaet {
   const hatSummenzeile = SUMMENZEILE_REGEX.test(text);
   const anzahlBetraege = text.match(BETRAG_REGEX)?.length ?? 0;
@@ -153,12 +188,9 @@ export function pruefeOcrQualitaet(text: string): OcrQualitaet {
 
   const werte = betraegeInCent(text);
   const groesster = werte.length ? Math.max(...werte) : 0;
-  const uebrige = werte.reduce((a, b) => a + b, 0) - groesster;
-  // Ein einziger Betrag ohne jeden anderen ist der Grenzfall dieser Regel: dann gibt es
-  // nichts, wogegen sich der Ueberhang messen liesse. Er gilt als beherrschend —
-  // Unendlich statt einer Division durch null.
-  const ueberhangGroessterBetrag =
-    werte.length === 0 ? null : uebrige > 0 ? groesster / uebrige : Number.POSITIVE_INFINITY;
+  // Die kleinere der beiden Lesarten (siehe betraegeMitAbgetrenntemKennzeichen).
+  const lesarten = [ueberhang(werte), ueberhang(betraegeMitAbgetrenntemKennzeichen(text))].filter((u) => u !== null);
+  const ueberhangGroessterBetrag = lesarten.length === 0 ? null : Math.min(...lesarten);
 
   // Mehrfach UND mit Positionen darunter: die Betraege OHNE die Kopien des groessten
   // muessen wenigstens die Haelfte von ihm ausmachen. Sonst genuegten ein Fuss-Fragment

@@ -24,6 +24,8 @@ export type ProtokollAktion =
 	| 'ki.reserve_grenze_erreicht'
 	| 'haushalt.angelegt'
 	| 'haushalt.geloescht'
+	| 'haushalt.stichwort'
+	| 'haushalt.einladung'
 	| 'nutzer.gesperrt'
 	| 'nutzer.entsperrt'
 	| 'selbstbedienung';

@@ -28,7 +28,8 @@ export const PROBLEM_LABELS: Record<string, string> = {
 	kein_bon_leer: 'Auf dem Bild ist kaum Text — sieht nicht wie ein Kassenbon aus.',
 	kein_bon_ohne_preise: 'Text ohne Preise — sieht nicht wie ein Kassenbon aus.',
 	kein_bon_kartenbeleg: 'Sieht aus wie ein Kartenbeleg, nicht wie ein Kassenbon.',
-	ohne_vorpruefung: 'Ohne Vorprüfung gelesen — jede Zahl mit dem Bild vergleichen.'
+	ohne_vorpruefung: 'Ohne Vorprüfung gelesen — jede Zahl mit dem Bild vergleichen.',
+	haendler_angeglichen: 'Händlername an einen bekannten angeglichen — ist es derselbe Laden?'
 };
 
 export const KEIN_BON_CODES = ['kein_bon_leer', 'kein_bon_ohne_preise', 'kein_bon_kartenbeleg'] as const;

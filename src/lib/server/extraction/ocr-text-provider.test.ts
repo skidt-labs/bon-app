@@ -701,3 +701,41 @@ describe('frageTextModell', () => {
     expect(r.receipt.items).toHaveLength(2);
   });
 });
+
+// Warnung/PDF (0.14.0): die Lesung vom Hochladen und die Textebene eines PDFs.
+describe('createOcrTextProvider: vorab und pdfText', () => {
+  const mitText = (text: string) => ({
+    name: 'paddleocr' as const,
+    lies: vi.fn(async () => ({ status: 'gelesen' as const, engine: 'paddleocr' as const, durationMs: 1, options: {}, text, zeilen: [] }))
+  });
+
+  it('mit vorab: liest nicht selbst und nimmt Text, Zeilen und Laufdaten der Lesung', async () => {
+    const fetchImpl = fakeFetchGibt(JSON.stringify(basisAntwort(ZWEI_ARTIKEL)));
+    const ocr = mitText(KAUDERWELSCH);
+    const provider = createOcrTextProvider({ baseUrl: 'https://example.test/v1', apiKey: 'k', model: 'm', fetchImpl: fetchImpl as unknown as typeof fetch, ocrAnbieter: ocr });
+    const zeilen = [{ text: 'BUTTER 1,99', box: [0, 0, 1, 1] as [number, number, number, number], confidence: 99 }];
+    const lauf = { engine: 'paddleocr' as const, durationMs: 7, options: { vorab: true } };
+    const r = await provider.extract(Buffer.from('bild'), undefined, { vorab: { text: LESBARER_TEXT, zeilen, lauf } });
+    expect(ocr.lies).not.toHaveBeenCalled();
+    expect(r.ocrText).toBe(LESBARER_TEXT);
+    expect(r.ocrZeilen).toEqual(zeilen);
+    expect(r.ocr).toEqual(lauf);
+  });
+
+  it('mit brauchbarem pdfText: OCR nur fuer die Zeilen, das Modell bekommt den PDF-Text', async () => {
+    const fetchImpl = fakeFetchGibt(JSON.stringify(basisAntwort(ZWEI_ARTIKEL)));
+    const ocr = mitText(KAUDERWELSCH);
+    const provider = createOcrTextProvider({ baseUrl: 'https://example.test/v1', apiKey: 'k', model: 'm', fetchImpl: fetchImpl as unknown as typeof fetch, ocrAnbieter: ocr });
+    const r = await provider.extract(Buffer.from('bild'), undefined, { pdfText: LESBARER_TEXT });
+    expect(ocr.lies).toHaveBeenCalledTimes(1);
+    expect(r.ocrText).toBe(LESBARER_TEXT);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('mit unbrauchbarem pdfText: wie ein Foto', async () => {
+    const fetchImpl = fakeFetchGibt(JSON.stringify(basisAntwort(ZWEI_ARTIKEL)));
+    const provider = createOcrTextProvider({ baseUrl: 'https://example.test/v1', apiKey: 'k', model: 'm', fetchImpl: fetchImpl as unknown as typeof fetch, ocrAnbieter: mitText(KAUDERWELSCH) });
+    await expect(provider.extract(Buffer.from('bild'), undefined, { pdfText: '  ' })).rejects.toBeInstanceOf(BonUnlesbarError);
+  });
+});
+

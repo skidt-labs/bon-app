@@ -13,7 +13,8 @@ const zeile = {
 	unitPriceCents: 109,
 	totalPriceCents: 109,
 	kategorie: 'Milchprodukte & Eier',
-	oberkategorie: 'Lebensmittel'
+	oberkategorie: 'Lebensmittel',
+	abgegebenAn: null as string | null
 };
 
 describe('csvFeld', () => {
@@ -59,6 +60,13 @@ describe('alsCsv', () => {
 			.split(';');
 		expect(spalten).toContain('-0,50');
 		expect(spalten).toContain('-50');
+	});
+
+	it('R2a: letzte Spalte „Abgegeben an“ nennt den Haushalt, sonst leer', () => {
+		const [kopf, eigen, abgegeben] = alsCsv([zeile, { ...zeile, abgegebenAn: 'Haushalt Beispiel' }]).split('\r\n');
+		expect(kopf.split(';').at(-1)).toBe('Abgegeben an');
+		expect(eigen.split(';').at(-1)).toBe('');
+		expect(abgegeben.split(';').at(-1)).toBe('Haushalt Beispiel');
 	});
 
 	it('gibt auch ohne Zeilen eine Kopfzeile aus', () => {

@@ -18,10 +18,10 @@ describe('Kategorie-Tabellen', () => {
 
   // DAS Lerngedaechtnis. Ohne diese Eindeutigkeit koennte derselbe Rohtext beim
   // selben Haendler auf zwei Produkte zeigen — und welche Regel gilt, waere Zufall.
-  it('erlaubt pro Haendler und Rohtext genau einen Alias', () => {
+  it('erlaubt pro Haushalt, Haendler und Rohtext genau einen Alias (0.16.0)', () => {
     const cfg = getTableConfig(productAliases);
     const namen = cfg.uniqueConstraints.flatMap((u) => u.columns.map((c) => c.name)).sort();
-    expect(namen).toEqual(['merchant_id', 'raw_text_normalized']);
+    expect(namen).toEqual(['household_id', 'merchant_id', 'raw_text_normalized']);
   });
 
   it('haengt Produkte an den Haushalt, Haendler aber nicht', () => {

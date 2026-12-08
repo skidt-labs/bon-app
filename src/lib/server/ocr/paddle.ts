@@ -1,4 +1,6 @@
 import type { OcrAnbieter, OcrAnbieterErgebnis, OcrLaufDaten, OcrWort, OcrZeile } from './anbieter';
+import type { Ecken } from '$lib/bons/neigung';
+import { modellText } from '$lib/bons/reihen';
 
 /**
  * Zeitlimit fuer einen einzelnen PaddleOCR-Lauf.
@@ -26,6 +28,8 @@ type DienstErkennung = {
 	/** 0..1 — der Dienst reicht PaddleOCRs eigene Skala durch. Siehe `alsProzent`. */
 	confidence: number;
 	box: [number, number, number, number];
+	/** Seit 0.15.0: die vier Ecken des schraegen Kastens (oben links, oben rechts, unten rechts, unten links). */
+	ecken?: Ecken;
 };
 
 type DienstAntwort = {
@@ -56,7 +60,7 @@ function zeileAus(e: DienstErkennung): OcrZeile {
 	// Eine Erkennung ist bei PaddleOCR ein Textkasten, kein Wort. Sie taucht deshalb
 	// als Zeile UND als ihr einziges Wort auf: die Zeile ist, was das Modell zu sehen
 	// bekommt, das Wort traegt denselben Rahmen fuer alles, was Koordinaten auswertet.
-	return { text: e.text, confidence: wort.confidence, box: e.box, woerter: [wort] };
+	return { text: e.text, confidence: wort.confidence, box: e.box, ...(e.ecken ? { ecken: e.ecken } : {}), woerter: [wort] };
 }
 
 /**
@@ -70,9 +74,14 @@ function zeileAus(e: DienstErkennung): OcrZeile {
  * **Eine Erkennung = eine Zeile.** Gemessen an den neun echten Bons ergibt das 85 bis
  * 171 Zeilen je Bon, deutlich mehr als bei Tesseract — Artikelname und Preis stehen
  * dann getrennt. Genau deshalb liest PaddleOCR den Jack-Wolfskin-Bon richtig, an dem
- * Tesseract den Preis zerstoert. Kaesten anhand ihrer y-Lage zusammenzuziehen waere
- * moeglich und vielleicht besser fuer das Modell — das ist eine Aenderung mit messbarer
- * Folge und gehoert hinter die Messung (Etappe 4), nicht davor.
+ * Tesseract den Preis zerstoert.
+ *
+ * **Der Text fuers Modell geht seit 0.15.0 Bon-Zeile fuer Bon-Zeile** (`modellText`): die
+ * Kaesten einer Reihe nebeneinander, schiefe Bons ueber die Ecken gerade gerechnet.
+ * Gemessen am 04.12.2026 an 33 bestaetigten Bons (Entwurf 2026-12-03-neigung), je zwei
+ * Laeufe: falsche Preise 76 → 26, vergessene Positionen 25 → 19, erfundene 24 → 17, gleiche
+ * Laufzeit. Die Zeilen (`zeilen`) bleiben in der Reihenfolge des Dienstes — `ocrZeile`
+ * der Positionen zeigt auf diese Indizes.
  */
 export function erzeugePaddleOcrAnbieter(deps?: {
 	baseUrl?: string;
@@ -170,7 +179,9 @@ export function erzeugePaddleOcrAnbieter(deps?: {
 			if (erkennungen.length === 0) return { ...fertig, status: 'nichtsGefunden' };
 
 			const zeilen = erkennungen.map(zeileAus);
-			const text = zeilen.map((z) => z.text).join('\n');
+			// Reihentext nur mit Ecken — gemessen ist er nur so. Ein alter Dienst ohne Ecken
+			// (Abbild noch nicht neu gebaut) bekommt den alten Text, Kasten fuer Kasten.
+			const text = zeilen.some((z) => z.ecken) ? modellText(zeilen) : zeilen.map((z) => z.text).join('\n');
 			if (!mitBoxen) return { ...fertig, status: 'gelesen', text };
 			return {
 				...fertig,

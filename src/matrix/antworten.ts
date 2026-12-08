@@ -1,4 +1,13 @@
 import { type AufnahmeErgebnis } from './ingest';
+import type { Grund } from '$lib/bons/hinweise';
+
+/** Wie der Bot sagt, was fehlt (0.14.0): „die Endsumme und das Datum habe ich nicht gefunden“. */
+function vermisst(gruende: Grund[]): string {
+	if (gruende.includes('kaum_text')) return 'ich konnte kaum Text lesen';
+	const was = gruende.map((g) => (g === 'keine_endsumme' ? 'die Endsumme' : 'das Datum'));
+	return `${was.join(' und ')} habe ich nicht gefunden`;
+}
+const NEU_FOTO = 'Schick lieber ein neues Foto — dieser Bon liegt trotzdem zur Prüfung bereit, einen überzähligen verwirfst du in der App.';
 
 /**
  * Erfolg wird als Reaktion (✅) auf das Bild gemeldet, nicht als Text — unaufdringlich
@@ -14,10 +23,18 @@ import { type AufnahmeErgebnis } from './ingest';
  * 'schon_bekannt' — siehe dort für die Begründung der Ruling-Umkehr.
  */
 const BESTAETIGUNGSTEXT = '✅ Bon angekommen, wird ausgelesen.';
+/** 0.16.0: Wer mehrere Haushalte hat, erfaehrt, wo der Bon gelandet ist. */
+const angekommen = (haushaltName?: string) => (haushaltName ? `Bon in „${haushaltName}“ angekommen` : 'Bon angekommen');
+const NICHT_EINGELESEN = 'Bon nicht eingelesen.';
 
 export function antwortFuer(ergebnis: AufnahmeErgebnis): { text: string | null; alarm: boolean } {
 	switch (ergebnis.art) {
 		case 'aufgenommen':
+			// 0.14.0: die Lesung beim Annehmen vermisst etwas — dann eine Warnung statt ✅. Der
+			// Bon bleibt (kein Verwerfen per Chat, Entwurf 2026-10-30-warnung-pdf).
+			if (ergebnis.gruende?.length) {
+				return { text: `⚠️ ${angekommen(ergebnis.haushaltName)}, aber ${vermisst(ergebnis.gruende)}. ${NEU_FOTO}`, alarm: false };
+			}
 			// Als TEXT, nicht als Reaktion. Eine Reaktion hängt an dem Ereignis, das
 			// sie annotiert — und genau dieses Ereignis löscht der Bot unmittelbar
 			// danach (E6, das Medium darf nicht doppelt liegen). Element zeigt eine
@@ -29,15 +46,36 @@ export function antwortFuer(ergebnis: AufnahmeErgebnis): { text: string | null; 
 			// und unmittelbar danach `m.room.redaction`, beide vom Bot. Zwei bewusste
 			// Entscheidungen des Entwurfs widersprachen sich, und jede war für sich
 			// geprüft und korrekt.
-			return { text: BESTAETIGUNGSTEXT, alarm: false };
+			return { text: ergebnis.haushaltName ? `✅ ${angekommen(ergebnis.haushaltName)}, wird ausgelesen.` : BESTAETIGUNGSTEXT, alarm: false };
+		case 'falsches_stichwort': {
+			const deine = ergebnis.gueltig.length
+				? `Deine Stichwörter: ${ergebnis.gueltig.join(', ')}.`
+				: 'Du hast noch keine Stichwörter — ohne Stichwort landet der Bon in deinem Standardhaushalt.';
+			const was = ergebnis.mehrdeutig
+				? 'Zwei Stichwörter in einer Nachricht — welcher Haushalt?'
+				: `Das Stichwort „${ergebnis.wort}“ kenne ich nicht.`;
+			return { text: `${was} ${deine} ${NICHT_EINGELESEN}`, alarm: false };
+		}
+		case 'scanner_privat':
+			return { text: `Als Bon-Scanner kannst du nicht privat hochladen. ${NICHT_EINGELESEN}`, alarm: false };
 		case 'aufgenommen_zu_klein':
+			// Mit Gruenden zusammen EINE Nachricht (Entwurf 2026-10-30-warnung-pdf).
+			if (ergebnis.gruende?.length) {
+				return {
+					text:
+						`⚠️ ${angekommen(ergebnis.haushaltName)}, aber ${vermisst(ergebnis.gruende)}. Das Bild ist ausserdem nur ${ergebnis.breite}px breit — ` +
+						'schick das neue Foto am besten über das Datei-Symbol statt über die Galerie, dann komprimiert Element nicht. ' +
+						'Dieser Bon liegt trotzdem zur Prüfung bereit, einen überzähligen verwirfst du in der App.',
+					alarm: false
+				};
+			}
 			// Entwurf E4: der Bon wird TROTZDEM gespeichert und ausgelesen — nichts wird
 			// weggeworfen —, aber der Betreiber kann einem Bild nicht ansehen, dass
 			// Element es kaputtkomprimiert hat. Der konkrete Ausweg (Datei-Symbol statt
 			// Galerie) ist der Kern der Meldung, nicht nur die blosse Warnung.
 			return {
 				text:
-					`⚠️ Bon angekommen, wird trotzdem ausgelesen. Das Bild ist aber nur ${ergebnis.breite}px breit — ` +
+					`⚠️ ${angekommen(ergebnis.haushaltName)}, wird trotzdem ausgelesen. Das Bild ist aber nur ${ergebnis.breite}px breit — ` +
 					'die Texterkennung liest bei so kleinen Bildern oft gar nichts. Schick es zur Sicherheit ' +
 					'nochmal über das Datei-Symbol statt über die Galerie, dann komprimiert Element nicht.',
 				alarm: false
@@ -69,6 +107,8 @@ export function antwortFuer(ergebnis: AufnahmeErgebnis): { text: string | null; 
 				text: `Das Bild ist zu gross (${mb(ergebnis.bytes)} MB, erlaubt sind ${mb(ergebnis.grenze)} MB). Schick es bitte kleiner.`,
 				alarm: false
 			};
+		case 'pdf_abgelehnt':
+			return { text: `${ergebnis.satz} Es ist kein Bon entstanden.`, alarm: false };
 		case 'kein_bild':
 			return {
 				text: 'Damit kann ich nichts anfangen — das sieht nicht nach einem lesbaren Bild aus. Es ist kein Bon entstanden.',

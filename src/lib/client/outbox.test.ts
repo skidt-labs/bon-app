@@ -132,6 +132,98 @@ describe('Outbox', () => {
 		expect(await pendingCount()).toBe(0);
 	});
 
+	// 0.14.0: die Vorab-Lesung meldet Gruende — die Scan-Seite zeigt daraus die Warnkarte.
+	it('sammelt Hinweise der Antworten mit Bon-Id', async () => {
+		const { enqueueUpload, flushOutbox } = await import('./outbox');
+		await enqueueUpload(new Blob(['a'], { type: 'image/webp' }), 'camera', NUTZER);
+		const antw = vi.fn(async () => new Response(JSON.stringify({ id: 'r9', queued: true, hinweis: { gruende: ['keine_endsumme'] } }), { status: 201 }));
+		const result = await flushOutbox({ nutzerId: NUTZER, fetchImpl: antw as unknown as typeof fetch });
+		expect(result.sent).toBe(1);
+		expect(result.hinweise).toEqual([{ id: 'r9', gruende: ['keine_endsumme'] }]);
+	});
+
+	it('merkt sich den Satz des Servers bei einer endgueltigen Ablehnung (PDF mit Passwort)', async () => {
+		const { enqueueUpload, flushOutbox, describeFlush } = await import('./outbox');
+		await enqueueUpload(new Blob(['%PDF'], { type: 'application/pdf' }), 'upload', NUTZER);
+		const nein = vi.fn(async () => new Response(JSON.stringify({ message: 'Das PDF ist passwortgeschützt.' }), { status: 422 }));
+		const result = await flushOutbox({ nutzerId: NUTZER, fetchImpl: nein as unknown as typeof fetch });
+		expect(result.rejected).toBe(1);
+		expect(result.ablehnSaetze).toEqual(['Das PDF ist passwortgeschützt.']);
+		expect(describeFlush(result)).toContain('Das PDF ist passwortgeschützt.');
+	});
+
+	// Abschlusspruefung 0.14.0, Wichtig 3: jedes Foto traegt einen festen Schluessel — auch beim
+	// erneuten Senden derselbe, damit der Server einen Doppel-Upload erkennt.
+	it('schickt je Foto einen festen Upload-Schluessel, beim Wiederholen denselben', async () => {
+		const { enqueueUpload, flushOutbox } = await import('./outbox');
+		await enqueueUpload(new Blob(['a'], { type: 'image/webp' }), 'camera', NUTZER);
+		const ids: string[] = [];
+		const erfasse = (status: number) =>
+			vi.fn(async (_u: string, init: RequestInit) => {
+				ids.push(String((init.body as FormData).get('upload_id')));
+				return new Response('{}', { status });
+			});
+		await flushOutbox({ nutzerId: NUTZER, fetchImpl: erfasse(503) as unknown as typeof fetch });
+		await flushOutbox({ nutzerId: NUTZER, fetchImpl: erfasse(201) as unknown as typeof fetch });
+		expect(ids).toHaveLength(2);
+		expect(ids[0]).toMatch(/^[0-9a-f-]{36}$/);
+		expect(ids[1]).toBe(ids[0]);
+	});
+
+	// 0.16.0: Haushalt und Schalter „privat“ gelten vom Aufnahmezeitpunkt — wer offline
+	// fotografiert und danach den Haushalt wechselt, soll den Bon dort haben, wo er ihn aufnahm.
+	it('traegt haushaltId und privat vom Aufnahmezeitpunkt und schickt sie als haushalt/privat mit', async () => {
+		const { enqueueUpload, flushOutbox } = await import('./outbox');
+		await enqueueUpload(new Blob(['a'], { type: 'image/webp' }), 'camera', NUTZER, { haushaltId: 'haushalt-zwei', privat: true });
+		await enqueueUpload(new Blob(['b'], { type: 'image/webp' }), 'camera', NUTZER);
+		const formen: FormData[] = [];
+		const fetchImpl = vi.fn(async (_u: string, init: RequestInit) => {
+			formen.push(init.body as FormData);
+			return new Response('{}', { status: 201 });
+		});
+		await flushOutbox({ nutzerId: NUTZER, fetchImpl: fetchImpl as unknown as typeof fetch });
+		expect(formen.map((f) => [f.get('haushalt'), f.get('privat')])).toEqual([
+			['haushalt-zwei', '1'],
+			[null, null]
+		]);
+	});
+
+	// Abschlusspruefung I1: aus dem Aufnahme-Haushalt entfernt → der Server sagt 403. Das Foto
+	// darf weder ewig festhaengen noch verschwinden noch still GETEILT im aktiven Haushalt
+	// landen: es geht einmal neu raus — ohne Haushalt, PRIVAT — und die Meldung sagt es.
+	it('403 fuer den Aufnahme-Haushalt: einmal privat in den aktiven Haushalt, Meldung sagt es', async () => {
+		const { enqueueUpload, flushOutbox, pendingCount, describeFlush, autoSyncMessage } = await import('./outbox');
+		await enqueueUpload(new Blob(['a'], { type: 'image/webp' }), 'camera', NUTZER, { haushaltId: 'haushalt-weg' });
+		const formen: FormData[] = [];
+		const fetchImpl = vi.fn(async (_u: string, init: RequestInit) => {
+			const f = init.body as FormData;
+			formen.push(f);
+			return f.get('haushalt')
+				? new Response(JSON.stringify({ message: 'In diesem Haushalt bist du nicht (mehr) Mitglied.' }), { status: 403 })
+				: new Response('{"id":"b1"}', { status: 201 });
+		});
+		const r = await flushOutbox({ nutzerId: NUTZER, fetchImpl: fetchImpl as unknown as typeof fetch });
+		expect(formen.map((f) => [f.get('haushalt'), f.get('privat')])).toEqual([
+			['haushalt-weg', null],
+			[null, '1']
+		]);
+		expect(r).toMatchObject({ sent: 0, umgeleitet: 1, kept: 0, rejected: 0 });
+		expect(await pendingCount()).toBe(0);
+		expect(describeFlush(r)).toContain('nicht mehr Mitglied');
+		expect(describeFlush(r)).toContain('privat');
+		expect(autoSyncMessage(r)).toContain('nicht mehr Mitglied');
+	});
+
+	it('403 ohne Aufnahme-Haushalt bleibt liegen wie bisher (kein zweiter Versuch)', async () => {
+		const { enqueueUpload, flushOutbox, pendingCount } = await import('./outbox');
+		await enqueueUpload(new Blob(['a'], { type: 'image/webp' }), 'camera', NUTZER);
+		const fetchImpl = vi.fn(async () => new Response('{}', { status: 403 }));
+		const r = await flushOutbox({ nutzerId: NUTZER, fetchImpl: fetchImpl as unknown as typeof fetch });
+		expect(fetchImpl).toHaveBeenCalledTimes(1);
+		expect(r).toMatchObject({ kept: 1 });
+		expect(await pendingCount()).toBe(1);
+	});
+
 	// Abweichung: 401 ("Nicht angemeldet") ist KEIN endgültiges Nein des Servers zu
 	// diesem Bild, sondern eine abgelaufene/fehlende Sitzung. Würde der Eintrag hier
 	// verworfen, verschwindet ein echtes Foto des Nutzers spurlos, nur weil die

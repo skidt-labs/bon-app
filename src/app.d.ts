@@ -10,8 +10,12 @@ declare global {
 			/**
 			 * Bei 409 aus Speichern/Bestaetigen (0.13.0): welcher Ausweg passt.
 			 * `veraltet` → „Meine Fassung speichern“, `status`/`doppel` → neu laden.
+			 * `ziel` (R2a): ein Bon von einem anderen Haushalt — nur die Kategorie ist aenderbar.
+			 * `abgeschickt` (R2a): Zeilen sind an einen anderen Haushalt abgeschickt — erst zuruecknehmen.
 			 */
-			code?: 'veraltet' | 'status' | 'doppel';
+			code?: 'veraltet' | 'status' | 'doppel' | 'ziel' | 'abgeschickt';
+			/** R2a: Ergebnis eines Eingangs-Wegs (annehmen, ablehnen, zuruecknehmen) bei 409. */
+			ergebnis?: string;
 		}
 		interface Locals {
 			user: SessionUser | null;

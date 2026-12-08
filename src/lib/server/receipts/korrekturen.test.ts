@@ -13,6 +13,7 @@ const zeile = (over: Record<string, unknown> = {}) => ({
 	vatClass: 'A',
 	appliesToLine: null,
 	categoryId: null,
+	fuer: null,
 	...over
 });
 
@@ -123,6 +124,20 @@ describe('pruefeKorrekturen', () => {
 	it('lehnt einen Bezug auf sich selbst ab', () => {
 		const k = korrekturenSchema.parse(rumpf({ items: [zeile({ lineType: 'discount', totalPriceCents: -50, appliesToLine: 1 })] }));
 		expect(pruefeKorrekturen(k).ok).toBe(false);
+	});
+
+	it('R2a: „für“ nur an Artikelzeilen — an einer Info- oder Rabattzeile abgelehnt', () => {
+		const ziel = '99999999-2222-4333-8444-555555555555';
+		for (const lineType of ['info', 'discount', 'deposit']) {
+			const k = korrekturenSchema.parse(rumpf({ items: [zeile({ lineType, fuer: ziel })] }));
+			expect(pruefeKorrekturen(k)).toEqual({ ok: false, grund: 'Zeile 1: nur Artikel lassen sich einem anderen Haushalt zuordnen.' });
+		}
+		expect(pruefeKorrekturen(korrekturenSchema.parse(rumpf({ items: [zeile({ fuer: ziel })] })))).toEqual({ ok: true });
+	});
+
+	it('R2a: fehlt „für“ (aeltere Seite), gilt null', () => {
+		const { fuer: _weg, ...ohne } = zeile();
+		expect(korrekturenSchema.parse(rumpf({ items: [ohne] })).items[0].fuer).toBeNull();
 	});
 
 	it('lehnt einen Bon ohne Positionen ab', () => {

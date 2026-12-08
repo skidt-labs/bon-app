@@ -4,6 +4,7 @@ import { statusText, quelleText, tagesgruppen, filterLink, formatWann, vonReserv
 describe('statusText und quelleText', () => {
 	it('uebersetzen jeden Wert und lassen Unbekanntes sichtbar', () => {
 		expect(statusText('review')).toBe('Prüfen');
+		expect(statusText('eingang')).toBe('Wartet auf Annahme');
 		expect(statusText('failed')).toBe('Fehlgeschlagen');
 		expect(statusText('extracting')).toBe('Wird gelesen');
 		expect(statusText('pending')).toBe('Wartet');

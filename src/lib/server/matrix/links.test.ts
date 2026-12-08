@@ -7,10 +7,12 @@ vi.mock('../db', () => {
 	// household_members) statt einem. `Kette` liefert bei jedem Aufruf dasselbe
 	// Objekt zurück (innerJoin UND where), damit beliebig viele Joins verkettbar
 	// bleiben, ohne die Attrappe bei jeder künftigen Erweiterung neu bauen zu müssen.
-	type Kette = { innerJoin: () => Kette; where: () => Promise<any[]> };
+	// 0.16.0: alle Mitgliedschaften, sortiert — where() liefert jetzt die Kette, orderBy() die Zeilen.
+	type Kette = { innerJoin: () => Kette; where: () => Kette; orderBy: () => Promise<any[]> };
 	const kette = (): Kette => ({
 		innerJoin: () => kette(),
-		where: () => Promise.resolve(mocks.zeilen)
+		where: () => kette(),
+		orderBy: () => Promise.resolve(mocks.zeilen)
 	});
 	return {
 		db: {
@@ -29,12 +31,18 @@ describe('Verknüpfungen', () => {
 		mocks.geloescht = [];
 	});
 
-	it('findet den App-Nutzer zu einem gekoppelten Matrix-Konto', async () => {
-		mocks.zeilen = [{ userId: 'u1', householdId: 'h1', displayName: 'Erika Mustermann' }];
+	it('findet den App-Nutzer samt aller Haushalte zu einem gekoppelten Matrix-Konto', async () => {
+		mocks.zeilen = [
+			{ userId: 'u1', displayName: 'Erika Mustermann', householdId: 'h1', name: 'Haushalt Musterhaus', stichwort: null, rolle: 'besitzer', standard: true },
+			{ userId: 'u1', displayName: 'Erika Mustermann', householdId: 'h2', name: 'Erika-Weg', stichwort: 'erika-weg', rolle: 'bon_scanner', standard: false }
+		];
 		expect(await nutzerZuMatrixId('@erika:example.org')).toEqual({
 			userId: 'u1',
-			householdId: 'h1',
-			displayName: 'Erika Mustermann'
+			displayName: 'Erika Mustermann',
+			haushalte: [
+				{ householdId: 'h1', name: 'Haushalt Musterhaus', stichwort: null, rolle: 'besitzer', standard: true },
+				{ householdId: 'h2', name: 'Erika-Weg', stichwort: 'erika-weg', rolle: 'bon_scanner', standard: false }
+			]
 		});
 	});
 

@@ -8,10 +8,9 @@ import { receiptPathFor } from '$lib/server/storage/images';
 import { parseBonZeit } from '$lib/server/zeit';
 import { ExtractionSchemaError, ExtractionHttpError, ExtractionTruncatedError } from '$lib/server/extraction/types';
 import { BonUnlesbarError, OcrWerkzeugKaputtError } from '$lib/server/extraction/ocr-text-provider';
-import { checkPlausibility } from '$lib/server/validation/plausibility';
-import { randPreiseAnwenden } from '$lib/server/extraction/randpreise';
-import { mengenzeilenAnwenden } from '$lib/server/extraction/mengenzeilen';
-import { vorzeichenAngleichen } from '$lib/bons/zeilenarten';
+import { nachbearbeiten } from '$lib/server/extraction/nachbearbeitung';
+import { pdfTextAus } from '$lib/server/einlesen/pdf';
+import { keinKassenbon } from '$lib/server/ocr/kein-bon';
 import type { ExtractionProvider, ExtractionUsage } from '$lib/server/extraction';
 import type { ExtractedReceipt } from '$lib/server/extraction/schema';
 import { KiKonfigurationFehler } from '$lib/server/ki/fehler';
@@ -21,7 +20,6 @@ import { preiseAusEnv, type Preise } from '$lib/server/ki/preise';
 export { preiseAusEnv, type Preise };
 import type { OcrLaufDaten, OcrZeileKurz } from '$lib/server/ocr/anbieter';
 import { ordneZeilenZu } from '$lib/server/ocr/zuordnung';
-import { keinKassenbon } from '$lib/server/ocr/kein-bon';
 import { getBoss, QUEUE_EXTRACT, type ExtractJob } from '$lib/server/queue/boss';
 import { readFile } from 'node:fs/promises';
 import { haendlerAufloesen } from '$lib/server/merchants';
@@ -31,6 +29,7 @@ import { NICHT_ERREICHBAR_HTTP } from '$lib/server/ki/umschalten';
 import type { TextModellZiel } from '$lib/server/extraction/ocr-text-provider';
 import { notifyMatrix } from '$lib/server/notify';
 import { DOPPEL_GRUND, originalFuerNeuenBon } from '$lib/server/bons/doppelt';
+import { autoBestaetigen, autoStandLesen, bekannteHaendlerNamen } from '$lib/server/bons/autoBestaetigen';
 
 /**
  * Entwurf E7a: unterscheidet einen VORÜBERGEHENDEN Fehler (der Mac ist gerade
@@ -151,6 +150,13 @@ export class BonNichtMehrOffen extends Error {
 export type ExtractDeps = {
   /** null: der Bon ist nicht mehr offen (siehe BonNichtMehrOffen) — nichts zu tun. */
   loadImage: (receiptId: string) => Promise<Buffer | null>;
+  /**
+   * 0.14.0: welches Bild (und welches PDF) der Bon gerade hat — damit eine Lesung vom
+   * Hochladen nur fuer genau dieses Bild gilt. Fehlt es (aeltere Tests), gibt es keine Lesung.
+   */
+  dateienVon?: (receiptId: string) => Promise<{ imagePath: string; pdfPath: string | null } | null>;
+  /** Die Textebene eines gespeicherten PDFs (einlesen/pdf.ts), null ohne brauchbaren Text. */
+  pdfTextVon?: (pdfPath: string) => Promise<string | null>;
   provider: ExtractionProvider;
   saveResult: (args: SaveArgs) => Promise<void>;
   /**
@@ -187,6 +193,12 @@ export type ExtractDeps = {
    * scheitert, erbt so nicht die des vorigen (Abschlusspruefung 02.10.2026).
    */
   auftragBeginnt?: () => void;
+  /**
+   * Erkennung optimieren (0.18.0): die Händlernamen, die im Haushalt schon ein Mensch bestätigt
+   * hat — die Nachbearbeitung gleicht einen verlesenen Namen daran an. Fehlt sie oder scheitert
+   * sie, wird nicht angeglichen; der Bon wird trotzdem gespeichert.
+   */
+  bekannteHaendler?: (receiptId: string) => Promise<string[]>;
 };
 
 export async function handleExtractJobs(
@@ -211,47 +223,44 @@ export async function handleExtractJobs(
         continue;
       }
       const ohneVorpruefung = job.data.ohneVorpruefung === true;
+      // 0.14.0: die Lesung vom Hochladen gilt nur fuer genau das Bild, fuer das sie entstand.
+      const dateien = (await deps.dateienVon?.(receiptId)) ?? null;
+      const v = job.data.vorab;
+      const passend = v && dateien && v.bildPfad === dateien.imagePath ? v : undefined;
+      // Scheiterte beim Hochladen nur die OCR eines PDFs (Text ja, Zeilen nein), liest der Worker
+      // die Zeilen selbst — sonst fehlten Markierung und Randpreise fuer immer (Abschlusspruefung Klein 4).
+      const vorab = passend && !(passend.quelle === 'pdf-text' && passend.zeilen === null) ? passend : undefined;
+      // PDF-Bon: die Textebene geht ans Modell — aus der Lesung, sonst neu aus dem PDF.
+      const pdfText = dateien?.pdfPath
+        ? passend?.quelle === 'pdf-text'
+          ? passend.text
+          : ((await deps.pdfTextVon?.(dateien.pdfPath)) ?? null)
+        : undefined;
       const { receipt: gelesen, usage, raw, servedModel, warnings, ocrText, ocr, ocrZeilen } = await deps.provider.extract(
         image,
         signal,
-        { ohneVorpruefung, frist }
+        {
+          ohneVorpruefung,
+          frist,
+          ...(vorab ? { vorab: { text: vorab.text, zeilen: vorab.zeilen, lauf: vorab.lauf } } : {}),
+          ...(pdfText !== undefined ? { pdfText } : {})
+        }
       );
-      // 0.12.0: Preise vom rechten Rand der eigenen Zeile (randpreise.ts). Steht ein
-      // Modell-Preis nirgends oder nur in der Zeilenmitte, gilt der Randbetrag der Reihe,
-      // deren Text zum Artikel passt. HIER und nicht erst in saveResult: die Summenprobe
-      // unten und die Zuordnung zu den OCR-Zeilen sollen den korrigierten Preis sehen.
-      let result = gelesen;
-      let randWarnungen: string[] = [];
-      if (ocrZeilen?.some((z) => z.box)) {
-        const nachgebessert = randPreiseAnwenden(gelesen.items, ocrZeilen);
-        if (nachgebessert.warnungen.length > 0) {
-          result = { ...gelesen, items: nachgebessert.items };
-          randWarnungen = nachgebessert.warnungen;
-        }
-        // 0.13.0: Mengenzeilen („2 x 1,09“) stehen mal ueber, mal unter ihrer Ware — die
-        // gehoert, deren Randbetrag Menge × Preis ist (mengenzeilen.ts). Nach den Randpreisen,
-        // damit sie den korrigierten Betrag vergleicht. Mengenprobe 06.11.2026: 0 richtige veraendert.
-        const mengen = mengenzeilenAnwenden(result.items, ocrZeilen);
-        if (mengen.warnungen.length > 0) {
-          result = { ...result, items: mengen.items };
-          randWarnungen = [...randWarnungen, ...mengen.warnungen];
-        }
+      // Randpreise, Mengenzeilen, Vorzeichen und Pruefungen: nachbearbeitung.ts (Worker und Messlauf teilen sie).
+      let bekannteHaendler: string[] = [];
+      try {
+        bekannteHaendler = (await deps.bekannteHaendler?.(receiptId)) ?? [];
+      } catch (fehler) {
+        console.error(`[worker] Bon ${receiptId}: bekannte Händler nicht geladen: ${fehler instanceof Error ? fehler.message : 'unbekannter Fehler'}`);
       }
-      // Abschlusspruefung 0.12.0: Rabatt und Pfandrueckgabe sind immer negativ — schon hier,
-      // damit Summenprobe und Pruefansicht sehen, was gespeichert wird.
-      result = { ...result, items: vorzeichenAngleichen(result.items) };
-      // Aufgabenstellung Punkt 3: `warnings` (Entwurf E7, Aufgabe 2) war bisher nur
-      // Transportweg — niemand sah sie. `needsReviewReason` ist der bestehende,
-      // tatsächlich sichtbare Weg (Review-Ansicht, Posteingang); checkPlausibility
-      // deckt Punkt 5 (fehlende Endsumme) bereits selbst über 'missing_total' ab.
-      const problems = [...checkPlausibility(result, deps.now()), ...warnings, ...randWarnungen];
-      // Kein Kassenbon? Nur beim Textweg (der Bildweg hat keinen OCR-Text) und nicht, wenn
-      // ein Mensch schon „Doch ein Bon" gesagt hat (Entwurf 2026-09-27-kein-bon).
-      const keinBon = ocrText !== null && !ohneVorpruefung ? keinKassenbon(ocrText) : null;
-      if (keinBon) problems.push(keinBon);
-      // Ohne Vorpruefung kann das Modell aus Kauderwelsch einen Bon erfinden (Pruefung
-      // 27.09.2026) — der Hinweis bittet, jede Zahl mit dem Bild zu vergleichen.
-      if (ohneVorpruefung) problems.push('ohne_vorpruefung');
+      const { result, problems } = nachbearbeiten(gelesen, {
+        bekannteHaendler,
+        ocrText,
+        ocrZeilen: ocrZeilen ?? null,
+        warnings,
+        ohneVorpruefung,
+        now: deps.now()
+      });
       await deps.saveResult({
         receiptId,
         result,
@@ -570,6 +579,9 @@ export function productionDeps(
         .from(receipts)
         .where(eq(receipts.id, receiptId));
       if (!row) throw new Error(`Bon ${receiptId} nicht gefunden`);
+      // R2a: ein Ziel-Bon hat kein Foto — es gibt nichts zu lesen, und sein Status bleibt unberuehrt.
+      if (row.imagePath === null) return null;
+      const bildPfad = row.imagePath;
       // Nur aus `pending` (oder einem Nachversuch aus `extracting`) heraus. Ein Nachversuch
       // von pg-boss kann einen Bon antreffen, den inzwischen ein Mensch eingetragen hat.
       const offen = await db
@@ -578,7 +590,34 @@ export function productionDeps(
         .where(and(eq(receipts.id, receiptId), inArray(receipts.status, ['pending', 'extracting'])))
         .returning({ id: receipts.id });
       if (offen.length === 0) return null;
-      return readFile(receiptPathFor(row.imagePath));
+      return readFile(receiptPathFor(bildPfad));
+    },
+
+    async bekannteHaendler(receiptId) {
+      const [bon] = await db
+        .select({ householdId: receipts.householdId, uploadedBy: receipts.uploadedBy })
+        .from(receipts)
+        .where(eq(receipts.id, receiptId));
+      return bon ? bekannteHaendlerNamen(bon.householdId, bon.uploadedBy, db, receiptId) : [];
+    },
+
+    async dateienVon(receiptId) {
+      const [row] = await db
+        .select({ imagePath: receipts.imagePath, pdfPath: receipts.pdfPath })
+        .from(receipts)
+        .where(eq(receipts.id, receiptId));
+      // R2a: ohne Bild (Ziel-Bon) keine Dateien.
+      if (!row || row.imagePath === null) return null;
+      return { imagePath: row.imagePath, pdfPath: row.pdfPath };
+    },
+
+    // „Neu lesen“ eines PDF-Bons: die Textebene wieder aus dem gespeicherten PDF (0.14.0).
+    async pdfTextVon(pdfPath) {
+      try {
+        return await pdfTextAus(await readFile(receiptPathFor(pdfPath)));
+      } catch {
+        return null;
+      }
     },
 
     provider,
@@ -714,6 +753,8 @@ export function productionDeps(
       // bonEinsortieren wirft nie: eine Kategorie ist wuenschenswert, ein Bon ist
       // unverzichtbar. Was schiefging, wird protokolliert, nicht geworfen.
       // 4.5: die Kategorien bekommen nur, was vom Auftrag bleibt, und hoeren mit ihm auf.
+      // Regel B: was der Worker gespeichert hat, VOR dem Einsortieren festhalten (autoBestaetigen.ts).
+      const autoStand = await autoStandLesen(receiptId, db).catch(() => null);
       const eingeordnet = await bonEinsortieren(
         receiptId,
         echteModellDeps({ ziel: provider.kategorienZiel ?? null, auftrag: frist ? { frist, signal } : undefined })
@@ -738,6 +779,11 @@ export function productionDeps(
           console.error(`[worker] Kategorie-Verbrauch für Bon ${receiptId} nicht gespeichert: ${meldung}`);
         }
       }
+      // Regel B (0.18.0): erst NACH dem Einsortieren — „jede Kategorie gelernt“ ist erst dann
+      // entschieden. Bestaetigt nur aus `review` heraus und wirft nie.
+      // Ohne festgehaltenen Stand nicht automatisch bestätigen — dann entscheidet ein Mensch.
+      const auto = autoStand ? await autoBestaetigen(receiptId, db, autoStand) : { bestaetigt: false };
+      if (auto.bestaetigt) console.log(`[worker] Bon ${receiptId} automatisch bestätigt`);
       if (eingeordnet.verworfen.length > 0) {
         // Erfundene Kategorien verschwinden nicht still — schlaegt das Modell dieselbe
         // immer wieder vor, gehoert sie vermutlich in den Baum (baum.ts).

@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { asc, count, eq } from 'drizzle-orm';
 import { db } from '$lib/server/db';
-import { categories, merchants, receipts, receiptItems } from '$lib/server/db/schema';
+import { categories, merchants, receipts, receiptItems, users, householdMembers } from '$lib/server/db/schema';
+import { randomUUID } from 'node:crypto';
 import { testHaushalt, zurueckgerollt, type Tx } from '$lib/server/db/testdaten';
 import type { Zugriffskontext } from '$lib/server/zugriff/kontext';
 import { korrekturenSchema, korrekturenAnwenden, KorrekturVerfehlt } from './korrekturen';
@@ -23,10 +24,10 @@ import { korrekturenSchema, korrekturenAnwenden, KorrekturVerfehlt } from './kor
 const AUS = process.env.RUN_DB_TESTS !== '1';
 
 /** Ein Bon in Pruefung mit vier Zeilen — nur in der Transaktion. */
-async function bonMitZeilen(tx: Tx, k: Zugriffskontext) {
+async function bonMitZeilen(tx: Tx, k: Zugriffskontext, sichtbarkeit: 'geteilt' | 'privat' = 'privat') {
 	const [b] = await tx
 		.insert(receipts)
-		.values({ householdId: k.haushaltId, uploadedBy: k.nutzerId, imagePath: 'test/korrektur.webp', thumbPath: 'test/korrektur.thumb.webp', status: 'review' })
+		.values({ householdId: k.haushaltId, uploadedBy: k.nutzerId, imagePath: 'test/korrektur.webp', thumbPath: 'test/korrektur.thumb.webp', status: 'review', sichtbarkeit })
 		.returning({ id: receipts.id });
 	await tx.insert(receiptItems).values(
 		['BUTTER', 'MILCH', 'KAESE', 'BROT'].map((rawText, i) => ({ receiptId: b.id, lineNo: i + 1, rawText, totalPriceCents: 100 + i }))
@@ -82,7 +83,7 @@ describe.skipIf(AUS)('korrekturenAnwenden gegen die echte Datenbank', () => {
 				geloescht: [letzte.id]
 			});
 
-			await korrekturenAnwenden(tx, id, k, { bestaetigen: true, userId: ich.nutzerId, ausStatus: kopfVorher.status });
+			await korrekturenAnwenden(tx, id, k, { bestaetigen: true, userId: ich.nutzerId, k: ich.k, ausStatus: kopfVorher.status });
 
 			const nachher = await tx
 				.select()
@@ -151,7 +152,7 @@ describe.skipIf(AUS)('korrekturenAnwenden gegen die echte Datenbank', () => {
 			// „Spaeter": speichern OHNE zu bestaetigen.
 			await korrekturenAnwenden(tx, id, rumpf(true), {
 				bestaetigen: false,
-				userId: ich.nutzerId,
+				userId: ich.nutzerId, k: ich.k,
 				warBestaetigt: false,
 				ausStatus: bon.status
 			});
@@ -165,25 +166,24 @@ describe.skipIf(AUS)('korrekturenAnwenden gegen die echte Datenbank', () => {
 
 			// Der Vorsatz ist gespeichert — das ist der eigentliche Punkt.
 			expect(nachher.privatGewuenscht).toBe(true);
-			// Und die Sichtbarkeit selbst hat sich NICHT veraendert — das ist die
-			// eigentliche Eigenschaft, nicht ein bestimmter Wert: ein
-			// Zwischenspeichern darf weder teilen noch privat machen, egal womit der
-			// Bon angefangen hat.
-			expect(nachher.sichtbarkeit).toBe(bon.sichtbarkeit);
+			// Seit 0.16.0 folgt die Sichtbarkeit dem Vorsatz des Hochladers bei JEDEM
+			// Speichern — ein schon geteilter ungepruefter Bon muss zurueckzuholen sein.
+			expect(nachher.sichtbarkeit).toBe('privat');
 
 			// Gegenprobe: ohne Haken wird der Vorsatz auf false gesetzt, nicht auf null
 			// gelassen — „ausdruecklich teilen" ist eine Entscheidung, keine Leerstelle.
 			await korrekturenAnwenden(tx, id, rumpf(false), {
 				bestaetigen: false,
-				userId: ich.nutzerId,
+				userId: ich.nutzerId, k: ich.k,
 				warBestaetigt: false,
 				ausStatus: bon.status
 			});
 			const [ohne] = await tx
-				.select({ privatGewuenscht: receipts.privatGewuenscht })
+				.select({ privatGewuenscht: receipts.privatGewuenscht, sichtbarkeit: receipts.sichtbarkeit })
 				.from(receipts)
 				.where(eq(receipts.id, id));
 			expect(ohne.privatGewuenscht).toBe(false);
+			expect(ohne.sichtbarkeit).toBe('geteilt');
 		});
 	});
 
@@ -235,7 +235,7 @@ describe.skipIf(AUS)('korrekturenAnwenden gegen die echte Datenbank', () => {
 			await tx.update(receipts).set({ status: 'pending' }).where(eq(receipts.id, id));
 			await expect(
 				tx.transaction((innen) =>
-					korrekturenAnwenden(innen, id, k, { bestaetigen: false, userId: ich.nutzerId, ausStatus: 'failed' })
+					korrekturenAnwenden(innen, id, k, { bestaetigen: false, userId: ich.nutzerId, k: ich.k, ausStatus: 'failed' })
 				)
 			).rejects.toBeInstanceOf(KorrekturVerfehlt);
 			const nachFehlschlag = await tx.select().from(receiptItems).where(eq(receiptItems.receiptId, id));
@@ -247,7 +247,7 @@ describe.skipIf(AUS)('korrekturenAnwenden gegen die echte Datenbank', () => {
 				.update(receipts)
 				.set({ status: 'failed', failureReason: 'Testlauf' })
 				.where(eq(receipts.id, id));
-			await korrekturenAnwenden(tx, id, k, { bestaetigen: false, userId: ich.nutzerId, ausStatus: 'failed' });
+			await korrekturenAnwenden(tx, id, k, { bestaetigen: false, userId: ich.nutzerId, k: ich.k, ausStatus: 'failed' });
 			const [kopf] = await tx.select().from(receipts).where(eq(receipts.id, id));
 			expect(kopf.status).toBe('review');
 			expect(kopf.failureReason).toBeNull();
@@ -298,14 +298,14 @@ describe.skipIf(AUS)('korrekturenAnwenden gegen die echte Datenbank', () => {
 				let zaehlung: { neu: number; geloescht: number } | null = null;
 				await korrekturenAnwenden(tx, id, k, {
 					bestaetigen: true,
-					userId: ich.nutzerId,
+					userId: ich.nutzerId, k: ich.k,
 					ausStatus: 'review',
 					beimUeberschreiben: (z) => (zaehlung = z)
 				});
 				const nachher = await zeilenVon(tx, id);
 				expect(nachher.map((z) => z.rawText)).toEqual(['BUTTER', 'MILCH', 'EISBERGSALAT']);
 				expect(nachher[2].id).not.toBe('00000000-0000-4000-8000-000000000001');
-				expect(zaehlung).toEqual({ neu: 1, geloescht: 2 });
+				expect(zaehlung).toEqual({ neu: 1, geloescht: 2, vormerkungen: 0 });
 				const [kopf] = await tx.select().from(receipts).where(eq(receipts.id, id));
 				expect(kopf.status).toBe('confirmed');
 			});
@@ -317,7 +317,7 @@ describe.skipIf(AUS)('korrekturenAnwenden gegen die echte Datenbank', () => {
 				const { id, zeilen } = await bonMitZeilen(tx, ich.k);
 				const k = fassung([{ id: zeilen[0].id, rawText: 'BUTTER' }]);
 				const fehler = await tx
-					.transaction((innen) => korrekturenAnwenden(innen, id, k, { bestaetigen: true, userId: ich.nutzerId, ausStatus: 'review' }))
+					.transaction((innen) => korrekturenAnwenden(innen, id, k, { bestaetigen: true, userId: ich.nutzerId, k: ich.k, ausStatus: 'review' }))
 					.catch((e) => e);
 				expect(fehler).toBeInstanceOf(KorrekturVerfehlt);
 				expect((fehler as KorrekturVerfehlt).art).toBe('zeilen');
@@ -333,7 +333,7 @@ describe.skipIf(AUS)('korrekturenAnwenden gegen die echte Datenbank', () => {
 					zeilen.map((z) => ({ id: z.id, rawText: z.rawText })),
 					{ ueberschreiben: true, geloescht: [zeilen[0].id, '00000000-0000-4000-8000-000000000002'] }
 				);
-				await korrekturenAnwenden(tx, id, k, { bestaetigen: false, userId: ich.nutzerId, ausStatus: 'review' });
+				await korrekturenAnwenden(tx, id, k, { bestaetigen: false, userId: ich.nutzerId, k: ich.k, ausStatus: 'review' });
 				expect(await zeilenVon(tx, id)).toHaveLength(4);
 			});
 		});
@@ -350,7 +350,7 @@ describe.skipIf(AUS)('korrekturenAnwenden gegen die echte Datenbank', () => {
 					{ ueberschreiben: true }
 				);
 				k.items[4].categoryId = kat.id;
-				const gelernt = await korrekturenAnwenden(tx, id, k, { bestaetigen: false, userId: ich.nutzerId, ausStatus: 'review' });
+				const gelernt = await korrekturenAnwenden(tx, id, k, { bestaetigen: false, userId: ich.nutzerId, k: ich.k, ausStatus: 'review' });
 				expect(gelernt).toEqual([]);
 				const neu = (await zeilenVon(tx, id)).find((z) => z.rawText === 'ALTE ZEILE')!;
 				expect(neu.categoryId).toBe(kat.id);
@@ -366,7 +366,7 @@ describe.skipIf(AUS)('korrekturenAnwenden gegen die echte Datenbank', () => {
 				await tx.update(receipts).set({ status: 'confirmed', confirmedAt: new Date() }).where(eq(receipts.id, id));
 				const k = fassung([{ id: zeilen[0].id, rawText: 'ANDERS' }], { ueberschreiben: true });
 				const fehler = await tx
-					.transaction((innen) => korrekturenAnwenden(innen, id, k, { bestaetigen: true, userId: ich.nutzerId, ausStatus: 'review' }))
+					.transaction((innen) => korrekturenAnwenden(innen, id, k, { bestaetigen: true, userId: ich.nutzerId, k: ich.k, ausStatus: 'review' }))
 					.catch((e) => e);
 				expect(fehler).toBeInstanceOf(KorrekturVerfehlt);
 				expect((fehler as KorrekturVerfehlt).art).toBe('status');
@@ -375,4 +375,97 @@ describe.skipIf(AUS)('korrekturenAnwenden gegen die echte Datenbank', () => {
 			});
 		});
 	});
+});
+
+describe.skipIf(AUS)('korrekturenAnwenden: was gelernt wird (Erkennung optimieren)', () => {
+	/** BUTTER und MILCH mit Kategorie x, KAESE ohne, BROT als Pfandzeile mit x. */
+	async function vorbereitet(tx: Tx, k: Zugriffskontext) {
+		const { id, kopf, zeilen } = await bonMitZeilen(tx, k, 'geteilt');
+		const [x, y] = await tx.select({ id: categories.id }).from(categories).limit(2);
+		for (const z of zeilen) {
+			if (z.rawText === 'KAESE') continue;
+			await tx
+				.update(receiptItems)
+				.set({ categoryId: x.id, categorySource: 'llm', ...(z.rawText === 'BROT' ? { lineType: 'deposit' as const } : {}) })
+				.where(eq(receiptItems.id, z.id));
+		}
+		const neu = await tx.select().from(receiptItems).where(eq(receiptItems.receiptId, id)).orderBy(asc(receiptItems.lineNo));
+		// MILCH bekommt von Hand die Kategorie y.
+		const korrigiert = neu.map((z) => (z.rawText === 'MILCH' ? { ...z, categoryId: y.id } : z));
+		return { id, kopf, k: rumpfMit(korrigiert as typeof neu, false), x: x.id, y: y.id };
+	}
+
+	it('Bestätigen: unveränderte Artikelzeilen mit Kategorie als bestaetigt, Hand-Änderung als korrektur', async () => {
+		await zurueckgerollt(async (tx) => {
+			const ich = await testHaushalt(tx);
+			const v = await vorbereitet(tx, ich.k);
+			const gelernt = await korrekturenAnwenden(tx, v.id, v.k, { bestaetigen: true, userId: ich.nutzerId, k: ich.k, ausStatus: v.kopf.status });
+			expect(gelernt).toEqual([
+				{ rawText: 'BUTTER', categoryId: v.x, art: 'bestaetigt' },
+				{ rawText: 'MILCH', categoryId: v.y, art: 'korrektur' }
+			]);
+		});
+	});
+
+	it('Speichern ohne Bestätigen lernt nur die Hand-Änderung', async () => {
+		await zurueckgerollt(async (tx) => {
+			const ich = await testHaushalt(tx);
+			const v = await vorbereitet(tx, ich.k);
+			const gelernt = await korrekturenAnwenden(tx, v.id, v.k, { bestaetigen: false, userId: ich.nutzerId, k: ich.k, ausStatus: v.kopf.status });
+			expect(gelernt).toEqual([{ rawText: 'MILCH', categoryId: v.y, art: 'korrektur' }]);
+		});
+	});
+});
+
+/** Derselbe Rumpf wie im R22-Test, nur mit waehlbarem Schalter. */
+function rumpfMit(vorher: (typeof receiptItems.$inferSelect)[], privatBehalten: boolean) {
+	return korrekturenSchema.parse({
+		receipt: { merchantNameRaw: null, purchasedAt: null, totalGrossCents: null, paymentMethod: null, privatBehalten },
+		items: vorher.map((z) => ({
+			id: z.id,
+			lineNo: z.lineNo,
+			rawText: z.rawText,
+			lineType: z.lineType,
+			quantity: z.quantity,
+			unit: z.unit,
+			unitPriceCents: z.unitPriceCents,
+			totalPriceCents: z.totalPriceCents,
+			vatClass: z.vatClass,
+			appliesToLine: z.appliesToLine,
+			categoryId: z.categoryId
+		})),
+		geloescht: []
+	});
+}
+
+describe.skipIf(AUS)('Sichtbarkeit beim Speichern (0.16.0)', () => {
+	const lies = async (tx: Tx, id: string) =>
+		(await tx.select({ s: receipts.sichtbarkeit, p: receipts.privatGewuenscht, st: receipts.status }).from(receipts).where(eq(receipts.id, id)))[0];
+
+	it('nur der Hochlader stellt privat', () =>
+		zurueckgerollt(async (tx) => {
+			const ich = await testHaushalt(tx);
+			const [anderer] = await tx
+				.insert(users)
+				.values({ oidcSub: `test-${randomUUID()}`, email: `${randomUUID()}@example.invalid`, displayName: 'Erika' })
+				.returning({ id: users.id });
+			await tx.insert(householdMembers).values({ householdId: ich.haushaltId, userId: anderer.id, rolle: 'mitglied' });
+			const { id, kopf, zeilen } = await bonMitZeilen(tx, ich.k, 'geteilt');
+
+			// Ein anderer Pruefer bestaetigt mit Haken „privat“ — das ist nicht seine Entscheidung.
+			await korrekturenAnwenden(tx, id, rumpfMit(zeilen, true), { bestaetigen: true, userId: anderer.id, k: { haushaltId: ich.haushaltId, nutzerId: anderer.id, rolle: 'mitglied' }, ausStatus: kopf.status });
+			expect(await lies(tx, id)).toMatchObject({ s: 'geteilt', p: null, st: 'confirmed' });
+
+			// Der Hochlader stellt ihn privat, auch nachtraeglich.
+			await korrekturenAnwenden(tx, id, rumpfMit(zeilen, true), { bestaetigen: false, warBestaetigt: true, userId: ich.nutzerId, k: ich.k, ausStatus: 'confirmed' });
+			expect(await lies(tx, id)).toMatchObject({ s: 'privat', p: true });
+		}));
+
+	it('Hochlader speichert ungeprueft mit privatBehalten → sofort privat', () =>
+		zurueckgerollt(async (tx) => {
+			const ich = await testHaushalt(tx);
+			const { id, kopf, zeilen } = await bonMitZeilen(tx, ich.k, 'geteilt');
+			await korrekturenAnwenden(tx, id, rumpfMit(zeilen, true), { bestaetigen: false, warBestaetigt: false, userId: ich.nutzerId, k: ich.k, ausStatus: kopf.status });
+			expect(await lies(tx, id)).toMatchObject({ s: 'privat', p: true, st: 'review' });
+		}));
 });

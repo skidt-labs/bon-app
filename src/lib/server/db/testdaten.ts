@@ -4,6 +4,7 @@ import { db } from './index';
 import { households, householdMembers, users } from './schema';
 import { datenbankName, istTestDatenbank } from './testwaechter';
 import type { Zugriffskontext } from '$lib/server/zugriff/kontext';
+import type { Rolle } from '$lib/server/haushalt/mitglieder';
 
 /**
  * Hilfen fuer DB-Tests gegen bon_test (Sammelfassung 0.11.0, Bereich 0). Nur von *.db.test.ts
@@ -32,9 +33,9 @@ export async function zurueckgerollt(f: (tx: Tx) => Promise<void>): Promise<void
 
 export async function testHaushalt(
 	tx: Tx,
-	opts: { rolle?: 'verwalter' | 'mitglied' } = {}
+	opts: { rolle?: Rolle } = {}
 ): Promise<{ haushaltId: string; nutzerId: string; k: Zugriffskontext }> {
-	const rolle = opts.rolle ?? 'verwalter';
+	const rolle = opts.rolle ?? 'besitzer';
 	const [h] = await tx
 		.insert(households)
 		.values({ name: 'Testhaushalt', slug: `test-${randomUUID()}` })
@@ -43,7 +44,7 @@ export async function testHaushalt(
 		.insert(users)
 		.values({ oidcSub: `test-${randomUUID()}`, email: `${randomUUID()}@example.invalid`, displayName: 'Testperson' })
 		.returning({ id: users.id });
-	await tx.insert(householdMembers).values({ householdId: h.id, userId: u.id, rolle });
+	await tx.insert(householdMembers).values({ householdId: h.id, userId: u.id, rolle, standard: true });
 	return { haushaltId: h.id, nutzerId: u.id, k: { haushaltId: h.id, nutzerId: u.id, rolle } };
 }
 
